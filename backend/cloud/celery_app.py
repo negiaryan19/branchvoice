@@ -1,13 +1,13 @@
 import logging
 import os
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from celery import Celery
 from redis import Redis, RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
-from .db import append_event, engine
+from .db import DEFAULT_CHECK_COMMAND, append_event, engine
 from .states import JobState
 
 logger = logging.getLogger(__name__)
@@ -33,11 +33,37 @@ def advance(job_id, previous, following):
             return
         payload = {}
         if following == JobState.AWAITING_APPROVAL:
-            payload = {"command": "pytest tests/backend -q", "commit_sha": row[0]["commit_sha"]}
-            conn.execute(text("""
+            repo_ctx = row[0] or {}
+            repo = str(repo_ctx.get("repo") or "").strip()
+            branch = str(repo_ctx.get("branch") or "").strip()
+            commit_sha = str(repo_ctx.get("commit_sha") or "").strip()
+            command = DEFAULT_CHECK_COMMAND
+
+            step_id = conn.scalar(text("""
                 INSERT INTO job_steps (job_id, step_index, tool_name, status, risk_level)
                 VALUES (:id, 0, 'pytest', 'AWAITING_APPROVAL', 'WRITE')
+                ON CONFLICT (job_id, step_index) DO NOTHING
+                RETURNING id
             """), {"id": job_id})
+            if step_id is None:
+                step_id = conn.scalar(text("""
+                    SELECT id FROM job_steps WHERE job_id = :id AND step_index = 0
+                """), {"id": job_id})
+
+            conn.execute(text("""
+                INSERT INTO approvals (id, job_id, step_id, repo, branch, commit_sha, command, decision)
+                VALUES (:approval_id, :job_id, :step_id, :repo, :branch, :commit_sha, :command, 'PENDING')
+                ON CONFLICT (step_id) DO NOTHING
+            """), {
+                "approval_id": uuid4(),
+                "job_id": job_id,
+                "step_id": step_id,
+                "repo": repo,
+                "branch": branch,
+                "commit_sha": commit_sha,
+                "command": command,
+            })
+            payload = {"command": command, "commit_sha": commit_sha}
         append_event(conn, job_id, following, payload)
     try:
         notifications.publish(f"job:{job_id}", following)
@@ -45,8 +71,7 @@ def advance(job_id, previous, following):
         logger.warning("Event committed for %s; subscribers will catch up from PostgreSQL", job_id)
 
 
-@app.task(autoretry_for=(OperationalError,), retry_backoff=True,
-          max_retries=2)
+@app.task(autoretry_for=(OperationalError,), retry_backoff=True, max_retries=2)
 def plan_job(job_id):
     job_id = UUID(job_id)
     advance(job_id, JobState.QUEUED, JobState.PLANNING)

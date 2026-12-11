@@ -90,38 +90,67 @@ The checks start a real HTTP server with a fresh temporary Git fixture and SQLit
 
 The cloud API runs separately from the local UI. Docker Compose starts PostgreSQL,
 Redis, a migration service, a dispatcher, a Celery worker and the API. Its port
-is bound to loopback. This single-user development slice accepts text and queues
-a proposed backend check for approval. Approval decisions and test execution
-belong to a later slice.
+is bound to loopback. This single-user development slice submits a repository-pinned
+job, creates a persistent step approval atomically, and records an idempotent
+`APPROVED` or `REJECTED` decision (`APPROVED` / `CANCELLED` job state) before
+any sandbox execution layer is added.
 
 ```bash
 docker compose up --build -d
 curl --fail http://127.0.0.1:8800/api/v1/ready
 ```
 
-Submit an example using the actual commit from your FlowCast checkout:
+### Walkthrough: submit → reopen → decide → reconnect
+
+1. **Submit** a job pinned to your repository branch and full commit SHA (`POST /api/v1/jobs`):
 
 ```bash
 sha=$(git -C /path/to/FlowCast rev-parse HEAD)
 curl --fail-with-body http://127.0.0.1:8800/api/v1/jobs \
   -H 'Content-Type: application/json' \
   -d "{\"input_text\":\"Backend tests chalao aur PR description bana do.\",\"repo_context\":{\"repo\":\"FlowCast\",\"branch\":\"fix/redis-lock\",\"commit_sha\":\"$sha\"}}"
+# -> {"id":"<JOB_UUID>","status":"QUEUED","events_url":"/api/v1/jobs/<JOB_UUID>/events"}
 ```
 
-Open the returned `events_url` on the same origin. After disconnecting,
-substitute the last received numeric event ID for `CURSOR`:
+2. **Stream** initial events until `AWAITING_APPROVAL` and note the last numeric `id:` (`CURSOR`), then close the connection:
 
 ```bash
-curl -N http://127.0.0.1:8800/api/v1/jobs/JOB_UUID/events
-curl -N -H 'Last-Event-ID: CURSOR' http://127.0.0.1:8800/api/v1/jobs/JOB_UUID/events
+curl -N http://127.0.0.1:8800/api/v1/jobs/<JOB_UUID>/events
+# ...
+# id: 3
+# event: job
+# data: {"type": "AWAITING_APPROVAL", "payload": {"command": "pytest tests/backend -q", "commit_sha": "<40-char-sha>"}}
 ```
 
-Submission commits the job, its first event and a pending-dispatch flag in
-one transaction. The dispatcher retries after broker failures. Conditional
-state transitions make duplicate Celery deliveries safe. The final event
-for this slice is `AWAITING_APPROVAL`. A stream subscribes to Redis before
-querying PostgreSQL, emits rows in ID order and polls again after missed
-wake-ups. Event IDs are global, so gaps between IDs within one job are normal.
+3. **Reopen** the pending approval later (`GET /api/v1/jobs/<JOB_UUID>/approval`):
+
+```bash
+curl --fail http://127.0.0.1:8800/api/v1/jobs/<JOB_UUID>/approval
+# -> {"approval_id":"<APPROVAL_UUID>","job_id":"<JOB_UUID>","step_id":1,"job_status":"AWAITING_APPROVAL","step_status":"AWAITING_APPROVAL","repo":"FlowCast","branch":"fix/redis-lock","commit_sha":"<40-char-sha>","command":"pytest tests/backend -q","decision":"PENDING","decided_at":null,"created_at":"...","events_url":"/api/v1/jobs/<JOB_UUID>/events"}
+```
+
+4. **Decide** (`POST /api/v1/jobs/<JOB_UUID>/approvals/<APPROVAL_UUID>` with `"APPROVED"` or `"REJECTED"`):
+
+```bash
+curl --fail-with-body -X POST http://127.0.0.1:8800/api/v1/jobs/<JOB_UUID>/approvals/<APPROVAL_UUID> \
+  -H 'Content-Type: application/json' \
+  -d '{"decision":"APPROVED"}'
+# -> {"approval_id":"<APPROVAL_UUID>","job_id":"<JOB_UUID>","step_id":1,"job_status":"APPROVED","step_status":"APPROVED","repo":"FlowCast","branch":"fix/redis-lock","commit_sha":"<40-char-sha>","command":"pytest tests/backend -q","decision":"APPROVED","decided_at":"...","created_at":"...","events_url":"/api/v1/jobs/<JOB_UUID>/events"}
+```
+
+5. **Reconnect** after disconnect using `Last-Event-ID: <CURSOR>` to receive the recorded decision event once:
+
+```bash
+curl -N -H 'Last-Event-ID: 3' http://127.0.0.1:8800/api/v1/jobs/<JOB_UUID>/events
+# id: 4
+# event: job
+# data: {"type": "APPROVED", "payload": {"approval_id": "<APPROVAL_UUID>", "step_id": 1, "decision": "APPROVED", "decided_at": "...", "repo": "FlowCast", "branch": "fix/redis-lock", "commit_sha": "<40-char-sha>", "command": "pytest tests/backend -q"}}
+```
+
+Notes:
+- Decision requests only accept `{"decision": "APPROVED" | "REJECTED"}`; attempting to override `command` or `commit_sha` returns HTTP `422`.
+- Repeating the same decision is idempotent and returns the original `decision` and `decided_at` timestamp; sending the opposite decision afterward returns HTTP `409`. Rejection transitions the job to `CANCELLED`.
+- Submission commits the job, its initial event and a pending-dispatch flag in one transaction; worker transitions lock `jobs` before inserting the step, `PENDING` approval and `AWAITING_APPROVAL` event together. `/api/v1/ready` verifies Alembic revision `0003` and Redis connectivity.
 
 Run the integration suite with live services:
 
@@ -130,8 +159,5 @@ docker compose --profile test build cloud-test
 docker compose run --rm cloud-test
 ```
 
-The suite prints the median, p95 and maximum HTTP submission time for 20
-requests. It also checks replay against stored rows, overlapping live messages,
-broker retry, duplicate delivery, input validation and a populated migration.
 Stop the development stack with `docker compose down`. Named volumes retain
-the jobs and queue.
+the jobs, approvals and queue.

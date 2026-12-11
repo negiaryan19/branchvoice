@@ -1,21 +1,25 @@
+"""Cloud REST and SSE API for durable job submission and commit-pinned approvals."""
 import json
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
 from anyio import to_thread
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from .celery_app import broker_url
-from .db import create_job, engine, events_after, exists
+from .db import ApprovalError, create_job, decide_approval, engine, events_after, exists, get_job_approval
 
+logger = logging.getLogger(__name__)
 Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 
 
@@ -29,6 +33,27 @@ class JobRequest(BaseModel):
     input_text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
     input_mode: Literal["text"] = "text"
     repo_context: RepoContext
+
+
+class ApprovalDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["APPROVED", "REJECTED"]
+
+
+class ApprovalSnapshotResponse(BaseModel):
+    approval_id: UUID
+    job_id: UUID
+    step_id: int
+    job_status: str
+    step_status: str
+    repo: str
+    branch: str
+    commit_sha: str
+    command: str
+    decision: Literal["PENDING", "APPROVED", "REJECTED"]
+    decided_at: datetime | None
+    created_at: datetime
+    events_url: str
 
 
 @asynccontextmanager
@@ -48,7 +73,7 @@ def health():
 
 def check_schema():
     with engine.connect() as conn:
-        return conn.scalar(text("SELECT version_num FROM alembic_version")) == "0002"
+        return conn.scalar(text("SELECT version_num FROM alembic_version")) == "0003"
 
 
 @app.get("/api/v1/ready")
@@ -65,6 +90,31 @@ async def ready():
 def submit(request: JobRequest):
     job_id = create_job(request.input_text, request.repo_context.model_dump())
     return {"id": job_id, "status": "QUEUED", "events_url": f"/api/v1/jobs/{job_id}/events"}
+
+
+@app.get("/api/v1/jobs/{job_id}/approval", response_model=ApprovalSnapshotResponse)
+async def get_approval(job_id: UUID):
+    try:
+        return await to_thread.run_sync(get_job_approval, job_id)
+    except ApprovalError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
+
+
+@app.post("/api/v1/jobs/{job_id}/approvals/{approval_id}", response_model=ApprovalSnapshotResponse)
+async def post_approval_decision(job_id: UUID, approval_id: UUID, body: ApprovalDecisionRequest):
+    try:
+        snapshot, newly_decided = await to_thread.run_sync(decide_approval, job_id, approval_id, body.decision)
+    except ApprovalError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
+
+    if newly_decided:
+        # Publish wake-up strictly after PostgreSQL transaction commit.
+        try:
+            await app.state.redis.publish(f"job:{job_id}", snapshot["job_status"])
+        except RedisError:
+            logger.warning("Decision committed for %s; SSE clients will catch up from PostgreSQL", job_id)
+
+    return snapshot
 
 
 async def stream_events(redis, job_id: UUID, cursor: int) -> AsyncIterator[str]:
