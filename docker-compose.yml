@@ -1,0 +1,71 @@
+x-cloud: &cloud
+  image: branchvoice-cloud:dev
+  build:
+    context: .
+    dockerfile: backend/cloud/Dockerfile
+    target: runtime
+  environment:
+    DATABASE_URL: postgresql+psycopg://branchvoice:branchvoice@postgres/branchvoice
+    REDIS_URL: redis://redis:6379/0
+
+x-ready: &ready
+  migrate: {condition: service_completed_successfully}
+  redis: {condition: service_healthy}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: branchvoice
+      POSTGRES_PASSWORD: branchvoice
+      POSTGRES_DB: branchvoice
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "branchvoice"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  migrate:
+    <<: *cloud
+    depends_on:
+      postgres: {condition: service_healthy}
+    command: alembic upgrade head
+  cloud-api:
+    <<: *cloud
+    depends_on: *ready
+    ports: ["127.0.0.1:8800:8800"]
+    command: uvicorn backend.cloud.api:app --host 0.0.0.0 --port 8800
+  dispatcher:
+    <<: *cloud
+    depends_on: *ready
+    command: python -m backend.cloud.dispatch
+  worker:
+    <<: *cloud
+    depends_on: *ready
+    command: celery -A backend.cloud.celery_app:app worker -l INFO --concurrency=2
+
+  cloud-test:
+    <<: *cloud
+    profiles: [test]
+    image: branchvoice-cloud-test:dev
+    build:
+      context: .
+      dockerfile: backend/cloud/Dockerfile
+      target: test
+    depends_on:
+      cloud-api: {condition: service_started}
+      worker: {condition: service_started}
+      dispatcher: {condition: service_started}
+
+volumes:
+  pgdata:
+  redisdata:
