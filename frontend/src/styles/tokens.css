@@ -1,0 +1,61 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;550;600;650;700&family=JetBrains+Mono:wght@400;500&display=swap');
+
+:root {
+  color-scheme: dark;
+  --canvas: #06080d;
+  --surface: rgba(17,22,34,.72);
+  --border: rgba(255,255,255,.08);
+  --grid-line: rgba(255,255,255,.04);
+  --text: #f8fafc;
+  --muted: #94a3b8;
+  --quiet: #7c899d;
+  --emerald: #10f5a0;
+  --cyan: #14f1d9;
+  --amber: #f59e0b;
+  --violet: #a855f7;
+  --gold: #eab308;
+  --crimson: #f43f5e;
+  --sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  font-family: var(--sans);
+  background: var(--canvas);
+  color: var(--text);
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.spotlight-card {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  backdrop-filter: blur(20px);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.06);
+}
+.spotlight-card::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(340px at var(--pointer-x,50%) var(--pointer-y,-300px),rgba(255,255,255,.045),transparent 70%);
+}
+.border-beam {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  padding: 1px;
+  border-radius: inherit;
+  background: conic-gradient(from var(--beam-angle),transparent 60%,var(--state-color) 85%,transparent 95%);
+  mask: linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  animation: beam-orbit 6s linear infinite;
+}
+@property --beam-angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+@keyframes beam-orbit { to { --beam-angle: 360deg; } }
+@media (prefers-reduced-motion: reduce) {
+  *,*::before,*::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
