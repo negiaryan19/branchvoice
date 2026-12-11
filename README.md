@@ -85,3 +85,53 @@ The checks start a real HTTP server with a fresh temporary Git fixture and SQLit
 | `frontend/` | React and TypeScript UI, Vite configuration, npm lockfile |
 | `backend/` | FastAPI endpoints, read-only Git inspection, execution, SQLite and Markdown generation |
 | `fixtures/` | Demo repository setup, fixed demo check and repeatable verification |
+
+## Durable cloud jobs (development)
+
+The cloud API runs separately from the local UI. Docker Compose starts PostgreSQL,
+Redis, a migration service, a dispatcher, a Celery worker and the API. Its port
+is bound to loopback. This single-user development slice accepts text and queues
+a proposed backend check for approval. Approval decisions and test execution
+belong to a later slice.
+
+```bash
+docker compose up --build -d
+curl --fail http://127.0.0.1:8800/api/v1/ready
+```
+
+Submit an example using the actual commit from your FlowCast checkout:
+
+```bash
+sha=$(git -C /path/to/FlowCast rev-parse HEAD)
+curl --fail-with-body http://127.0.0.1:8800/api/v1/jobs \
+  -H 'Content-Type: application/json' \
+  -d "{\"input_text\":\"Backend tests chalao aur PR description bana do.\",\"repo_context\":{\"repo\":\"FlowCast\",\"branch\":\"fix/redis-lock\",\"commit_sha\":\"$sha\"}}"
+```
+
+Open the returned `events_url` on the same origin. After disconnecting,
+substitute the last received numeric event ID for `CURSOR`:
+
+```bash
+curl -N http://127.0.0.1:8800/api/v1/jobs/JOB_UUID/events
+curl -N -H 'Last-Event-ID: CURSOR' http://127.0.0.1:8800/api/v1/jobs/JOB_UUID/events
+```
+
+Submission commits the job, its first event and a pending-dispatch flag in
+one transaction. The dispatcher retries after broker failures. Conditional
+state transitions make duplicate Celery deliveries safe. The final event
+for this slice is `AWAITING_APPROVAL`. A stream subscribes to Redis before
+querying PostgreSQL, emits rows in ID order and polls again after missed
+wake-ups. Event IDs are global, so gaps between IDs within one job are normal.
+
+Run the integration suite with live services:
+
+```bash
+docker compose --profile test build cloud-test
+docker compose run --rm cloud-test
+```
+
+The suite prints the median, p95 and maximum HTTP submission time for 20
+requests. It also checks replay against stored rows, overlapping live messages,
+broker retry, duplicate delivery, input validation and a populated migration.
+Stop the development stack with `docker compose down`. Named volumes retain
+the jobs and queue.
