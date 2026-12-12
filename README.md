@@ -86,6 +86,18 @@ The checks start a real HTTP server with a fresh temporary Git fixture and SQLit
 | `backend/` | FastAPI endpoints, read-only Git inspection, execution, SQLite and Markdown generation |
 | `fixtures/` | Demo repository setup, fixed demo check and repeatable verification |
 
+## Trusted local Sentinel policy
+
+`backend/sentinel.py` is a deterministic gate between untrusted planning and
+trusted local tools. Construct it with the local workspace roots the user has
+selected, then evaluate a `ProposedAction`. Read-only operations use an exact
+command allowlist and return `ALLOW`; state-changing operations return `ASK`
+only when target, command where required, and full commit SHA are present. The
+`approval_binding` SHA-256 changes if any approved field changes. Unknown
+actions, shell composition, workspace escapes, forced recursive deletion,
+Keychain access, environment dumps, and `.env`, `.ssh`, `.aws`, `/etc`, or
+`/System` targets return `DENY`. The Sentinel performs no execution itself.
+
 ## Durable cloud jobs (development)
 
 The cloud API runs separately from the local UI. Docker Compose starts PostgreSQL,
