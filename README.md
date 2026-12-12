@@ -180,6 +180,19 @@ docker compose up --build -d cloud-api
 npm run dev:cloud --prefix frontend
 ```
 
+The transcription response preserves both the provider output and the normalized
+command text as `raw_text` and `clean_text`. It also returns a conservative
+allowlisted intent (`action`, `target`, `command`, and `params`). Unknown speech
+returns `action: "unknown"` and never invents a shell command. Edit
+`config/aliases.json`, or point `BRANCHVOICE_ALIASES_FILE` at a private JSON
+file with the same schema, to add spoken technical terms and local path aliases.
+
+When the API runs directly on an Apple Silicon Mac, install `mlx-whisper` in
+that environment and set `VOICE_TRANSCRIBER=mlx` to use it without Groq.
+`VOICE_TRANSCRIBER=auto` (the default) uses Groq when configured and falls back
+to local `mlx-whisper` when the provider is unavailable. The Docker cloud API
+normally uses Groq because MLX is a macOS Apple Silicon runtime.
+
 Open `http://127.0.0.1:5174/cloud.html#/workspace`, allow microphone access, then use the
 button or press **Option+Space** to start and stop recording. The returned text
 is inserted into the editable intent field. The shortcut works while the

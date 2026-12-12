@@ -5,6 +5,7 @@ COPY backend/cloud/requirements.txt backend/cloud/requirements.txt
 RUN pip install --no-cache-dir -r backend/cloud/requirements.txt
 COPY backend/__init__.py backend/__init__.py
 COPY backend/cloud backend/cloud
+COPY config config
 COPY alembic.ini .
 COPY migrations migrations
 

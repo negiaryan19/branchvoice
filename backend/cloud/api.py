@@ -1,7 +1,9 @@
 """Cloud REST and SSE API for durable job submission and commit-pinned approvals."""
+import importlib
 import json
 import logging
 import os
+import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -20,6 +22,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .celery_app import broker_url
 from .db import ApprovalError, create_job, decide_approval, engine, events_after, exists, get_job_approval
+from .voice import build_voice_intent
 
 logger = logging.getLogger(__name__)
 Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
@@ -71,9 +74,26 @@ class ApprovalSnapshotResponse(BaseModel):
     events_url: str
 
 
+VoiceAction = Literal[
+    "unknown",
+    "run_docker_check",
+    "git_status",
+    "git_diff",
+    "check_ports",
+    "list_files",
+    "open_app",
+    "organize_files",
+    "mcp_github_pr",
+]
+
+
 class VoiceTranscriptionResponse(BaseModel):
-    text: str
-    model: Literal["whisper-large-v3-turbo"]
+    raw_text: str
+    clean_text: str
+    action: VoiceAction
+    target: str | None
+    command: str | None
+    params: dict[str, str]
 
 
 @asynccontextmanager
@@ -127,18 +147,45 @@ async def read_audio(request: Request) -> bytes:
     return b"".join(chunks)
 
 
-@app.post("/api/v1/voice/transcribe", response_model=VoiceTranscriptionResponse)
-async def transcribe_voice(request: Request):
-    content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
-    extension = AUDIO_EXTENSIONS.get(content_type)
-    if not extension:
-        raise HTTPException(415, "Use a supported audio recording format")
+class LocalWhisperUnavailable(Exception):
+    pass
 
-    audio = await read_audio(request)
-    api_key = os.environ.get("GROQ_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(503, "Voice transcription is not configured")
 
+def transcribe_with_mlx(audio: bytes, extension: str) -> str:
+    """Run optional mlx-whisper only when the API is hosted directly on Apple Silicon."""
+    try:
+        mlx_whisper = importlib.import_module("mlx_whisper")
+    except ImportError as exc:
+        raise LocalWhisperUnavailable from exc
+
+    filename = ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=f".{extension}", delete=False) as recording:
+            recording.write(audio)
+            filename = recording.name
+        result = mlx_whisper.transcribe(
+            filename,
+            path_or_hf_repo=os.environ.get(
+                "MLX_WHISPER_MODEL",
+                "mlx-community/whisper-large-v3-turbo",
+            ),
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(502, "Local transcription failed") from exc
+    finally:
+        if filename:
+            try:
+                os.unlink(filename)
+            except FileNotFoundError:
+                pass
+
+    text_value = result.get("text", "").strip() if isinstance(result, dict) else ""
+    if not text_value:
+        raise HTTPException(422, "No speech was detected")
+    return text_value
+
+
+async def transcribe_with_groq(audio: bytes, extension: str, content_type: str, api_key: str) -> str:
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=10.0)) as client:
             response = await client.post(
@@ -149,7 +196,8 @@ async def transcribe_voice(request: Request):
                     "model": "whisper-large-v3-turbo",
                     "response_format": "json",
                     "temperature": "0",
-                    "prompt": "BranchVoice, GitHub, pytest, Alembic, Postgres, Redis, Celery, FastAPI. Hinglish software development commands.",
+                    "language": "en",
+                    "prompt": "Transcribe English and Roman-script Hinglish in Latin characters. BranchVoice, GitHub, pytest, Alembic, Postgres, Redis, Celery, FastAPI. Software development commands.",
                 },
             )
     except httpx.TimeoutException as exc:
@@ -170,7 +218,48 @@ async def transcribe_voice(request: Request):
         raise HTTPException(502, "Transcription provider returned an invalid response") from exc
     if not text_value:
         raise HTTPException(422, "No speech was detected")
-    return {"text": text_value, "model": "whisper-large-v3-turbo"}
+    return text_value
+
+
+@app.post("/api/v1/voice/transcribe", response_model=VoiceTranscriptionResponse)
+async def transcribe_voice(request: Request):
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
+    extension = AUDIO_EXTENSIONS.get(content_type)
+    if not extension:
+        raise HTTPException(415, "Use a supported audio recording format")
+
+    audio = await read_audio(request)
+    mode = os.environ.get("VOICE_TRANSCRIBER", "auto").strip().lower()
+    if mode not in {"auto", "groq", "mlx"}:
+        raise HTTPException(503, "VOICE_TRANSCRIBER must be auto, groq, or mlx")
+
+    raw_text: str | None = None
+    groq_error: HTTPException | None = None
+    api_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if mode in {"auto", "groq"} and api_key:
+        try:
+            raw_text = await transcribe_with_groq(audio, extension, content_type, api_key)
+        except HTTPException as exc:
+            if mode == "groq":
+                raise
+            groq_error = exc
+    elif mode == "groq":
+        raise HTTPException(503, "Groq transcription is not configured")
+
+    if raw_text is None and mode in {"auto", "mlx"}:
+        try:
+            raw_text = await to_thread.run_sync(transcribe_with_mlx, audio, extension)
+        except LocalWhisperUnavailable:
+            if groq_error is not None:
+                raise groq_error
+            detail = "Local mlx-whisper is not installed" if mode == "mlx" else "Voice transcription is not configured"
+            raise HTTPException(503, detail) from None
+
+    if raw_text is None:
+        if groq_error is not None:
+            raise groq_error
+        raise HTTPException(503, "Voice transcription is not configured")
+    return build_voice_intent(raw_text)
 
 
 @app.post("/api/v1/jobs", status_code=202)

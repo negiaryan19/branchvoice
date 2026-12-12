@@ -4,8 +4,12 @@ const MAX_RECORDING_MS = 60_000
 const MIME_TYPES = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/webm']
 
 interface TranscriptionResponse {
-  text: string
-  model: string
+  raw_text: string
+  clean_text: string
+  action: string
+  target: string | null
+  command: string | null
+  params: Record<string, string>
 }
 
 async function responseError(response: Response) {
@@ -131,7 +135,7 @@ export function useVoiceAudio(onTranscript: (text: string) => void) {
           if (!response.ok) throw new Error(await responseError(response))
           return response.json() as Promise<TranscriptionResponse>
         }).then(result => {
-          if (request === generation.current) transcriptHandler.current(result.text)
+          if (request === generation.current) transcriptHandler.current(result.clean_text)
         }).catch(reason => {
           if (request === generation.current) {
             setError(reason instanceof Error ? reason.message : 'Transcription failed. Please try again.')
