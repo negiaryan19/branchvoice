@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "fillers": [
+    "um",
+    "umm",
+    "uh",
+    "matlab",
+    "basically",
+    "actually",
+    "you know"
+  ],
+  "aliases": {
+    "branch voice": "BranchVoice",
+    "branchvoice": "BranchVoice",
+    "pie test": "pytest",
+    "py test": "pytest",
+    "fast api": "FastAPI",
+    "alembic": "Alembic",
+    "celery": "Celery",
+    "post gres": "Postgres",
+    "postgre sql": "PostgreSQL",
+    "red is": "Redis",
+    "git hub": "GitHub",
+    "docker compose": "Docker Compose",
+    "camel case": "camelCase",
+    "snake case": "snake_case",
+    "back end": "backend",
+    "front end": "frontend",
+    "commit sha": "commit SHA",
+    "chaleo": "chalao",
+    "chale o": "chalao"
+  },
+  "targets": {
+    "branchvoice repo": ".",
+    "branchvoice repository": ".",
+    "current repo": ".",
+    "current repository": ".",
+    "downloads folder": "~/Downloads",
+    "antigravity": "Antigravity IDE",
+    "visual studio code": "Visual Studio Code",
+    "vs code": "Visual Studio Code",
+    "terminal": "Terminal"
+  }
+}
