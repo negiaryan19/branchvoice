@@ -1,6 +1,7 @@
 """Cloud REST and SSE API for durable job submission and commit-pinned approvals."""
 import json
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -8,7 +9,8 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from anyio import to_thread
-from fastapi import FastAPI, Header, HTTPException
+import httpx
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from redis.asyncio import Redis
@@ -21,6 +23,19 @@ from .db import ApprovalError, create_job, decide_approval, engine, events_after
 
 logger = logging.getLogger(__name__)
 Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
+MAX_AUDIO_BYTES = 12 * 1024 * 1024
+GROQ_TRANSCRIPTIONS_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+AUDIO_EXTENSIONS = {
+    "audio/flac": "flac",
+    "audio/m4a": "m4a",
+    "audio/mp4": "mp4",
+    "audio/mpeg": "mp3",
+    "audio/ogg": "ogg",
+    "audio/wav": "wav",
+    "audio/webm": "webm",
+    "audio/x-m4a": "m4a",
+    "audio/x-wav": "wav",
+}
 
 
 class RepoContext(BaseModel):
@@ -56,6 +71,11 @@ class ApprovalSnapshotResponse(BaseModel):
     events_url: str
 
 
+class VoiceTranscriptionResponse(BaseModel):
+    text: str
+    model: Literal["whisper-large-v3-turbo"]
+
+
 @asynccontextmanager
 async def lifespan(app):
     async with Redis.from_url(broker_url, socket_connect_timeout=2, socket_timeout=5) as redis:
@@ -84,6 +104,73 @@ async def ready():
     except (SQLAlchemyError, RedisError):
         pass
     raise HTTPException(503, "Database migration or broker unavailable")
+
+
+async def read_audio(request: Request) -> bytes:
+    declared_size = request.headers.get("content-length")
+    if declared_size:
+        try:
+            if int(declared_size) > MAX_AUDIO_BYTES:
+                raise HTTPException(413, "Recording is too large")
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid Content-Length header") from exc
+
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > MAX_AUDIO_BYTES:
+            raise HTTPException(413, "Recording is too large")
+        chunks.append(chunk)
+    if not size:
+        raise HTTPException(422, "Recording is empty")
+    return b"".join(chunks)
+
+
+@app.post("/api/v1/voice/transcribe", response_model=VoiceTranscriptionResponse)
+async def transcribe_voice(request: Request):
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
+    extension = AUDIO_EXTENSIONS.get(content_type)
+    if not extension:
+        raise HTTPException(415, "Use a supported audio recording format")
+
+    audio = await read_audio(request)
+    api_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(503, "Voice transcription is not configured")
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=10.0)) as client:
+            response = await client.post(
+                GROQ_TRANSCRIPTIONS_URL,
+                headers={"Authorization": f"Bearer {api_key}"},
+                files={"file": (f"branchvoice.{extension}", audio, content_type)},
+                data={
+                    "model": "whisper-large-v3-turbo",
+                    "response_format": "json",
+                    "temperature": "0",
+                    "prompt": "BranchVoice, GitHub, pytest, Alembic, Postgres, Redis, Celery, FastAPI. Hinglish software development commands.",
+                },
+            )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "Transcription provider timed out") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Transcription provider is unavailable") from exc
+
+    if response.status_code == 401:
+        raise HTTPException(502, "Transcription credentials were rejected")
+    if response.status_code == 429:
+        raise HTTPException(503, "Transcription rate limit reached; try again shortly")
+    if not response.is_success:
+        logger.warning("Groq transcription failed with status %s", response.status_code)
+        raise HTTPException(502, "Transcription failed")
+    try:
+        text_value = response.json().get("text", "").strip()
+    except (ValueError, AttributeError) as exc:
+        raise HTTPException(502, "Transcription provider returned an invalid response") from exc
+    if not text_value:
+        raise HTTPException(422, "No speech was detected")
+    return {"text": text_value, "model": "whisper-large-v3-turbo"}
 
 
 @app.post("/api/v1/jobs", status_code=202)

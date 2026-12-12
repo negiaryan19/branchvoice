@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { AudioLines, Check, ChevronDown, Command, GitBranch, LockKeyhole, Mic, RotateCcw, ShieldCheck, Square, X } from 'lucide-react'
 import type { StudioController } from '../hooks/useSampleStudio'
 import { useVoiceAudio } from '../hooks/useVoiceAudio'
@@ -14,24 +14,33 @@ const stateChoices: AgentState[] = ['IDLE','LISTENING','PLANNING','READ_EXECUTIO
 const statusTitles = { idle: 'Start with the story.', approval: 'A moment for your approval.', running: 'Putting the sample together.', complete: 'A clearer handoff.', cancelled: 'Your call. Cancelled.' }
 export function WorkspacePage({ studio }: { studio: StudioController }) {
   const { session, dispatch } = studio
-  const audio = useVoiceAudio()
+  const addTranscript = useCallback((text: string) => {
+    const existing = session.why.trim()
+    dispatch({type:'edit',field:'why',value:existing ? `${existing}\n${text}` : text})
+  }, [dispatch, session.why])
+  const audio = useVoiceAudio(addTranscript)
   const [visualState,setVisualState] = useState<AgentState | null>(null)
   const [lab,setLab] = useState(false)
   const approval = useRef<HTMLButtonElement>(null)
   const completeHeading = useRef<HTMLHeadingElement>(null)
   const realState: AgentState = session.phase === 'approval' ? 'AWAITING_APPROVAL' : session.phase === 'running' ? 'EXECUTING_WRITE' : session.phase === 'complete' ? session.run?.scenario === 'failing' ? 'FAILED' : 'VERIFIED' : session.phase === 'cancelled' ? 'CANCELLED' : 'IDLE'
-  const state = audio.listening ? 'LISTENING' : visualState ?? realState
+  const state = audio.listening ? 'LISTENING' : audio.transcribing ? 'PLANNING' : visualState ?? realState
   const appearance = stateAppearance[state]
   useEffect(() => {
     if (session.phase === 'approval') approval.current?.focus()
     if (session.phase === 'complete') completeHeading.current?.focus()
-    if (session.phase !== 'idle') audio.stop()
-  }, [session.phase,audio.stop])
+    if (session.phase !== 'idle') audio.cancel()
+  }, [session.phase,audio.cancel])
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        audio.stop()
+        audio.cancel()
         if (session.phase === 'approval') { dispatch({type:'cancel'}); event.preventDefault() }
+      }
+      if (event.altKey && event.code === 'Space' && !event.metaKey && !event.ctrlKey && session.phase === 'idle' && !event.repeat) {
+        event.preventDefault()
+        if (audio.listening) audio.finish()
+        else if (!audio.pending && !audio.transcribing) void audio.start()
       }
       if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && session.phase === 'idle') {
         event.preventDefault(); dispatch({type:'review'})
@@ -39,16 +48,16 @@ export function WorkspacePage({ studio }: { studio: StudioController }) {
     }
     addEventListener('keydown',keyboard)
     return () => removeEventListener('keydown',keyboard)
-  }, [audio.stop,dispatch,session.phase])
-  const reset = () => { audio.stop(); setVisualState(null); dispatch({type:'reset'}) }
+  }, [audio.cancel,audio.finish,audio.listening,audio.pending,audio.start,audio.transcribing,dispatch,session.phase])
+  const reset = () => { audio.cancel(); setVisualState(null); dispatch({type:'reset'}) }
   return <div className="workspace-page" style={{'--state-color':appearance.color,'--state-secondary':appearance.secondary} as CSSProperties}>
     <section className="workspace-heading"><div><p className="eyebrow">YOUR WORKSPACE</p><h1 ref={completeHeading} tabIndex={-1}>{statusTitles[session.phase]}</h1><p>{session.phase === 'complete' ? 'Your intent and the evidence, ready for a human review.' : 'The why, the edge case, and the proof—in one place.'}</p></div><span className="badge badge-neutral"><span className="status-dot"/>Sample workflow</span></section>
     <div className="repo-context"><div><span className="context-example">EXAMPLE REPOSITORY</span><strong>FlowCast</strong><span className="context-separator">/</span><code><GitBranch size={14}/>fix/redis-lock</code><code className="commit-chip">{session.head.slice(0,7)}</code></div><span>No editor connected</span></div>
     <div className="workspace-disclosure"><ShieldCheck size={14}/><span>This is an interactive sample. No repository is read and no command is executed.</span></div>
     <div className={`workbench ${session.phase === 'complete' ? 'workbench-complete' : ''}`}>
       <div className="intent-column">
-        <section className="voice-panel"><div className="panel-header"><span><AudioLines size={15}/>VOICE & INTENT</span><span>{audio.listening ? 'LOCAL MIC' : visualState ? 'STATE PREVIEW' : 'EN + हि'}</span></div><div className="workspace-globe"><Globe state={state} sample={audio.sample}/></div><div className="voice-status" aria-live="polite"><span className="status-dot"/>{!visualState && session.phase === 'running' ? 'Simulating the sample handoff' : appearance.label}</div><p className="voice-caption">{audio.listening ? 'Amplitude only. Audio is not saved or sent.' : visualState ? 'Visual preview only. Workflow state is unchanged.' : 'Speak the why. Keep the context.'}</p></section>
-        {session.phase !== 'complete' && <SpotlightCard className="intent-card"><div className="intent-card-heading"><h2>Your intent</h2>{session.phase === 'idle' && <button className="text-button" onClick={() => dispatch({type:'load-example'})}>Use example</button>}</div><label htmlFor="intent-why">Why did you make this change?</label><textarea id="intent-why" placeholder="Do requests ek saath aa rahi thi, isliye Redis lock add kiya…" value={session.why} onChange={event => dispatch({type:'edit',field:'why',value:event.target.value})} rows={4} maxLength={16000} readOnly={session.phase !== 'idle'}/><label htmlFor="intent-concern">Where should the reviewer look closer?<span>Optional</span></label><textarea id="intent-concern" placeholder="Token refresh when the lock expires mid-request…" value={session.closerLook} onChange={event => dispatch({type:'edit',field:'closerLook',value:event.target.value})} rows={2} maxLength={4000} readOnly={session.phase !== 'idle'}/><div className="intent-tools"><span>English or Hinglish</span><button className={`button button-secondary button-small ${audio.listening ? 'recording' : ''}`} disabled={audio.pending || session.phase !== 'idle'} onClick={() => audio.listening ? audio.stop() : void audio.start()}>{audio.listening ? <Square size={13}/> : <Mic size={14}/>} {audio.pending ? 'Requesting…' : audio.listening ? 'Stop mic' : 'Try microphone'}</button></div><p className="mic-disclosure">Mic drives the globe locally. Transcription is not connected.</p>{audio.error && <p className="inline-error" role="alert">{audio.error}</p>}</SpotlightCard>}
+        <section className="voice-panel"><div className="panel-header"><span><AudioLines size={15}/>VOICE & INTENT</span><span>{audio.listening ? 'RECORDING' : audio.transcribing ? 'GROQ WHISPER' : visualState ? 'STATE PREVIEW' : 'EN + हि'}</span></div><div className="workspace-globe"><Globe state={state} sample={audio.sample}/></div><div className="voice-status" aria-live="polite"><span className="status-dot"/>{audio.transcribing ? 'Turning speech into text' : !visualState && session.phase === 'running' ? 'Simulating the sample handoff' : appearance.label}</div><p className="voice-caption">{audio.listening ? 'Speak naturally, then stop to transcribe.' : audio.transcribing ? 'Your recording is being transcribed.' : visualState ? 'Visual preview only. Workflow state is unchanged.' : 'Speak the why. Keep the context.'}</p></section>
+        {session.phase !== 'complete' && <SpotlightCard className="intent-card"><div className="intent-card-heading"><h2>Your intent</h2>{session.phase === 'idle' && <button className="text-button" onClick={() => dispatch({type:'load-example'})}>Use example</button>}</div><label htmlFor="intent-why">Why did you make this change?</label><textarea id="intent-why" placeholder="Do requests ek saath aa rahi thi, isliye Redis lock add kiya…" value={session.why} onChange={event => dispatch({type:'edit',field:'why',value:event.target.value})} rows={4} maxLength={16000} readOnly={session.phase !== 'idle'}/><label htmlFor="intent-concern">Where should the reviewer look closer?<span>Optional</span></label><textarea id="intent-concern" placeholder="Token refresh when the lock expires mid-request…" value={session.closerLook} onChange={event => dispatch({type:'edit',field:'closerLook',value:event.target.value})} rows={2} maxLength={4000} readOnly={session.phase !== 'idle'}/><div className="intent-tools"><span>English or Hinglish · <kbd>⌥ Space</kbd></span><button className={`button button-secondary button-small ${audio.listening ? 'recording' : ''}`} disabled={audio.pending || audio.transcribing || session.phase !== 'idle'} onClick={() => audio.listening ? audio.finish() : void audio.start()}>{audio.listening ? <Square size={13}/> : <Mic size={14}/>} {audio.pending ? 'Requesting…' : audio.transcribing ? 'Transcribing…' : audio.listening ? 'Stop & transcribe' : 'Start microphone'}</button></div><p className="mic-disclosure">Press <kbd>⌥ Space</kbd> anywhere in BranchVoice. Recordings are sent through the backend to Groq for transcription and are not stored by BranchVoice.</p>{audio.error && <p className="inline-error" role="alert">{audio.error}</p>}</SpotlightCard>}
         <section className="workflow-progress" aria-label="Handoff progress"><h2>THE HANDOFF</h2>{[
           {title:'Your intent',detail:'Root cause and review focus',done:session.phase !== 'idle'},
           {title:'Your approval',detail:'Exact command and pinned commit',done:['running','complete'].includes(session.phase)},
@@ -64,6 +73,6 @@ export function WorkspacePage({ studio }: { studio: StudioController }) {
         {session.phase === 'complete' && session.run && <><div className="completed-toolbar"><span className="badge badge-neutral">Sample handoff complete</span><button className="text-button" onClick={reset}><RotateCcw size={13}/>New sample</button></div>{session.run.head !== session.run.commit && <div className="moved-warning"><GitBranch size={18}/><div><strong>HEAD moved. This receipt didn’t.</strong><p>Sample commit {session.run.commit.slice(0,7)} was approved. HEAD is now {session.run.head.slice(0,7)}. A new run is required.</p></div></div>}<TestReceipt run={session.run}/><PrDraftEditor run={session.run} edit={(field,value) => dispatch({type:'edit-draft',field,value})} save={() => studio.save(session.run!)} notice={studio.storageNotice}/></>}
       </div>
     </div>
-    {import.meta.env.DEV && <details className="state-lab" open={lab} onToggle={event => setLab(event.currentTarget.open)}><summary><Command size={14}/>State lab <span>Development only</span><ChevronDown size={13}/></summary><div>{stateChoices.map(value => <button key={value} aria-pressed={visualState === value} onClick={() => { audio.stop(); setVisualState(value) }}>{value.replaceAll('_',' ').toLowerCase()}</button>)}<button onClick={() => { audio.stop(); setVisualState(null) }}>Follow workflow</button><button onClick={() => dispatch({type:'move-head'})}>Push sample commit B</button></div></details>}
+    {import.meta.env.DEV && <details className="state-lab" open={lab} onToggle={event => setLab(event.currentTarget.open)}><summary><Command size={14}/>State lab <span>Development only</span><ChevronDown size={13}/></summary><div>{stateChoices.map(value => <button key={value} aria-pressed={visualState === value} onClick={() => { audio.cancel(); setVisualState(value) }}>{value.replaceAll('_',' ').toLowerCase()}</button>)}<button onClick={() => { audio.cancel(); setVisualState(null) }}>Follow workflow</button><button onClick={() => dispatch({type:'move-head'})}>Push sample commit B</button></div></details>}
   </div>
 }
