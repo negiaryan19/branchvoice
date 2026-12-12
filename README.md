@@ -161,3 +161,27 @@ docker compose run --rm cloud-test
 
 Stop the development stack with `docker compose down`. Named volumes retain
 the jobs, approvals and queue.
+
+## Voice transcription (development)
+
+The Cloud Studio records up to 60 seconds of audio in the browser and sends it
+to the cloud API, which calls Groq's `whisper-large-v3-turbo` model. BranchVoice
+does not persist the recording. Put the provider key in the repository root
+`.env` file; that file is ignored by Git:
+
+```bash
+GROQ_API_KEY=gsk_your_key_here
+```
+
+Restart `cloud-api` after adding or changing the key:
+
+```bash
+docker compose up --build -d cloud-api
+npm run dev:cloud --prefix frontend
+```
+
+Open `http://127.0.0.1:5174/cloud.html#/workspace`, allow microphone access, then use the
+button or press **Option+Space** to start and stop recording. The returned text
+is inserted into the editable intent field. The shortcut works while the
+BranchVoice page is open and focused. A system-wide Fn shortcut requires the
+native desktop helper and macOS Accessibility permission.
