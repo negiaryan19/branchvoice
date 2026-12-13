@@ -98,6 +98,18 @@ actions, shell composition, workspace escapes, forced recursive deletion,
 Keychain access, environment dumps, and `.env`, `.ssh`, `.aws`, `/etc`, or
 `/System` targets return `DENY`. The Sentinel performs no execution itself.
 
+## Whitelisted local tools
+
+`backend/local_tools.py` exposes fixed local operations for the trusted layer:
+opening a named macOS app, inspecting listening TCP ports, reading Git state
+through `Repository`, and previewing or consuming the existing isolated check
+runner. Subprocesses use argument arrays, never a shell, and receive a small
+environment without host credentials. File organization accepts only regular
+files inside the selected root. It produces a content-bound dry-run plan first;
+application requires the exact plan ID, revalidates file fingerprints, refuses
+symlinks and overwrites, and moves trash into a recoverable
+`.branchvoice/trash/<plan-id>/` folder.
+
 ## Durable cloud jobs (development)
 
 The cloud API runs separately from the local UI. Docker Compose starts PostgreSQL,
