@@ -51,12 +51,74 @@ class SentinelTests(unittest.TestCase):
         self.assertEqual(decision.policy, "DENY")
 
     def test_recursive_forced_delete_and_keychain_access_are_denied(self):
-        for command in ("rm -rf build", "rm -fR build", "security dump-keychain", "printenv"):
+        for command in (
+            "rm -rf build",
+            "rm -fR build",
+            "security dump-keychain",
+            'security "dump-keychain"',
+            '"/usr/bin/security" "find-generic-password"',
+            "security -v 'find-internet-password'",
+            "security export",
+            "printenv",
+        ):
             with self.subTest(command=command):
                 decision = self.sentinel.evaluate(ProposedAction(
                     "shell_write", str(self.root), command, SHA
                 ))
                 self.assertEqual(decision.policy, "DENY")
+
+    def test_interpreter_evaluation_wrappers_are_denied_before_approval(self):
+        for command in (
+            "sh -c 'rm -rf build'",
+            "bash -c 'rm -rf build'",
+            "/bin/zsh -c 'rm -rf build'",
+            "python -c 'print(1)'",
+            "/usr/bin/python3 -c 'print(1)'",
+            "node --eval 'process.exit(0)'",
+            "perl -e 'exit 0'",
+            "ruby -e 'exit 0'",
+            "command sh -c 'rm -rf build'",
+            "xargs /bin/bash -c 'rm -rf build'",
+            "env bash -c 'rm -rf build'",
+        ):
+            with self.subTest(command=command):
+                decision = self.sentinel.evaluate(ProposedAction(
+                    "shell_write", str(self.root), command, SHA
+                ))
+                self.assertEqual(decision.policy, "DENY")
+
+        malformed = self.sentinel.evaluate(ProposedAction(
+            "shell_write", str(self.root), "sh -c 'unterminated", SHA
+        ))
+        self.assertEqual(malformed.policy, "DENY")
+        valid = self.sentinel.evaluate(ProposedAction(
+            "run_docker_check", str(self.root), "pytest tests/backend -q", SHA
+        ))
+        self.assertEqual(valid.policy, "ASK")
+
+    def test_only_exact_sandbox_check_grammar_is_approval_eligible(self):
+        for command in ("pytest -q", "pytest tests/backend -q"):
+            with self.subTest(command=command):
+                decision = self.sentinel.evaluate(ProposedAction(
+                    "run_docker_check", str(self.root), command, SHA
+                ))
+                self.assertEqual(decision.policy, "ASK")
+        for command in (
+            "pytest tests/cloud -q",
+            "python -m pytest -q",
+            "pytest -q --rootdir=/tmp",
+            "touch marker.txt",
+        ):
+            with self.subTest(command=command):
+                decision = self.sentinel.evaluate(ProposedAction(
+                    "run_docker_check", str(self.root), command, SHA
+                ))
+                self.assertEqual(decision.policy, "DENY")
+
+        raw_write = self.sentinel.evaluate(ProposedAction(
+            "shell_write", str(self.root), "touch marker.txt", SHA
+        ))
+        self.assertEqual(raw_write.policy, "DENY")
 
     def test_secret_paths_and_env_files_are_denied(self):
         for target in ("~/.ssh", "~/.aws", "/etc", "/System", self.root / ".env.local"):
