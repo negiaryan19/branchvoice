@@ -174,6 +174,27 @@ docker compose run --rm cloud-test
 Stop the development stack with `docker compose down`. Named volumes retain
 the jobs, approvals and queue.
 
+## Approved cloud execution and receipts
+
+Alembic `0004` adds one durable execution receipt per approved step and a
+separate execution dispatch outbox. Rejection creates no receipt. Approvals for
+an absolute local repository path are dispatched idempotently; the worker checks
+that the checkout is clean and that branch, `HEAD`, saved command, and approved
+commit SHA still match before calling the existing `checks.py` runner. The runner
+retains its 90-second limit, read-only snapshot, credential-free environment and
+`--network=none` Docker isolation. Stdout and stderr are bounded and appended as
+ordered `EXECUTION_LOG` events, so reconnecting with `Last-Event-ID` replays the
+same evidence. `GET /api/v1/jobs/{job_id}/receipt` returns the pinned final
+receipt, including exact exit code and SHA. A nonzero test exit is still a
+`VERIFIED` receipt because the failure evidence is real; runner or stale-checkout
+errors become `FAILED` or `STALE`.
+
+The Compose worker cannot see arbitrary Mac paths by default. Run the worker
+natively in the same trusted Mac environment as the selected checkout and local
+BranchVoice data directory, or mount only an explicitly selected checkout and
+Docker socket into a dedicated worker. Never mount the home directory or host
+credential folders. Relative demo repository labels remain approval-only.
+
 ## Voice transcription (development)
 
 The Cloud Studio records up to 60 seconds of audio in the browser and sends it
