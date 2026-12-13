@@ -186,6 +186,19 @@ docker compose run --rm cloud-test
 Stop the development stack with `docker compose down`. Named volumes retain
 the jobs, approvals and queue.
 
+## Optional MCP connectors
+
+`backend/mcp_client.py` defines a transport protocol rather than embedding a
+GitHub SDK or credential. The default registry exposes only
+`mcp_github_pr -> github.create_pull_request`. Every call recomputes the
+Sentinel decision and requires the exact approval binding for action, target and
+commit SHA. Planner arguments and connector responses containing
+credential-shaped keys are rejected; connector authentication remains inside
+the connector configuration and is never forwarded to the planner or sandbox.
+Unknown, missing, oversized and non-JSON connector results fail closed. Add new
+connectors by implementing `MCPTransport` and registering an explicit `MCPTool`;
+do not expose arbitrary server or tool names.
+
 ## Approved cloud execution and receipts
 
 Alembic `0004` adds one durable execution receipt per approved step and a
