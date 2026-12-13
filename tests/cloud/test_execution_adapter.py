@@ -1,5 +1,6 @@
 """Unit tests for the adapter from cloud receipts to the existing local runner."""
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
@@ -24,6 +25,14 @@ class ExecutionAdapterTests(unittest.TestCase):
         result = execute_claimed_receipt(self.receipt())
         self.assertEqual(result["status"], "STALE")
         self.assertEqual(finish.call_args.args[2], "STALE")
+
+    @patch("backend.cloud.execution.finish_execution")
+    @patch("backend.cloud.execution.Repository")
+    def test_workspace_escape_fails_before_repository_inspection(self, repository, finish):
+        finish.return_value = {"status": "FAILED"}
+        execute_claimed_receipt(self.receipt(), (Path("/trusted").resolve(),))
+        repository.assert_not_called()
+        self.assertIn("outside", finish.call_args.kwargs["detail"])
 
     @patch("backend.cloud.execution.finish_execution")
     @patch("backend.cloud.execution.checks.approve")

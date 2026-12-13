@@ -21,7 +21,7 @@ def _bounded(value: str) -> str:
     return value[:MAX_LOG_CHARS] + "\n[BranchVoice truncated this stream]"
 
 
-def execute_claimed_receipt(receipt: dict) -> dict:
+def execute_claimed_receipt(receipt: dict, allowed_roots: tuple[Path, ...] | None = None) -> dict:
     """Validate SHA and command, then reuse checks.preview/approve unchanged."""
     job_id = UUID(str(receipt["job_id"]))
     receipt_id = UUID(str(receipt["receipt_id"]))
@@ -29,6 +29,11 @@ def execute_claimed_receipt(receipt: dict) -> dict:
         repo_path = Path(receipt["repo"])
         if not repo_path.is_absolute():
             raise Problem("Approved repository path is not absolute.", 409)
+        repo_path = repo_path.expanduser().resolve(strict=False)
+        if allowed_roots and not any(
+            repo_path == root or repo_path.is_relative_to(root) for root in allowed_roots
+        ):
+            raise Problem("Approved repository is outside the native worker workspace roots.", 403)
         repo = Repository(str(repo_path))
         identity = repo.identity()
         if identity["commit"] != receipt["commit_sha"]:

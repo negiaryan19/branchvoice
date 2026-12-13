@@ -146,6 +146,55 @@ def claim_execution(job_id: UUID) -> dict | None:
         return _format_receipt_row({**row, "status": "RUNNING", "started_at": started_at})
 
 
+def claim_next_execution() -> dict | None:
+    """Claim the oldest native receipt, recovering work abandoned beyond the runner limit."""
+    with engine.begin() as conn:
+        row = conn.execute(text("""
+            SELECT r.id AS receipt_id, r.job_id, r.approval_id, r.step_id,
+                   r.repo, r.branch, r.commit_sha, r.command, r.status,
+                   r.runner, r.local_run_id, r.exit_code, r.stdout, r.stderr,
+                   r.detail, r.created_at, r.started_at, r.finished_at,
+                   j.status AS job_status
+            FROM execution_receipts r
+            JOIN jobs j ON j.id = r.job_id
+            WHERE r.repo LIKE '/%'
+              AND ((r.status = 'PENDING' AND j.status = 'APPROVED')
+                OR (r.status = 'RUNNING' AND j.status = 'EXECUTING'
+                    AND r.started_at < now() - interval '3 minutes'))
+            ORDER BY r.created_at
+            LIMIT 1
+            FOR UPDATE OF r, j SKIP LOCKED
+        """)).mappings().first()
+        if row is None:
+            return None
+
+        recovered = row["status"] == "RUNNING"
+        started_at = conn.scalar(text("""
+            UPDATE execution_receipts
+            SET status = 'RUNNING', started_at = now(), finished_at = NULL,
+                runner = NULL, local_run_id = NULL, exit_code = NULL,
+                stdout = '', stderr = '', detail = ''
+            WHERE id = :receipt_id RETURNING started_at
+        """), {"receipt_id": row["receipt_id"]})
+        conn.execute(text("""
+            UPDATE jobs SET status = 'EXECUTING', execution_dispatch_pending = false
+            WHERE id = :job_id
+        """), {"job_id": row["job_id"]})
+        conn.execute(text("""
+            UPDATE job_steps SET status = 'EXECUTING' WHERE id = :step_id
+        """), {"step_id": row["step_id"]})
+        append_event(conn, row["job_id"], "EXECUTION_RECOVERED" if recovered else JobState.EXECUTING, {
+            "receipt_id": str(row["receipt_id"]),
+            "commit_sha": row["commit_sha"],
+            "command": row["command"],
+        })
+        return _format_receipt_row({
+            **row, "status": "RUNNING", "started_at": started_at,
+            "runner": None, "local_run_id": None, "exit_code": None,
+            "stdout": "", "stderr": "", "detail": "", "finished_at": None,
+        })
+
+
 def record_execution_log(job_id: UUID, receipt_id: UUID, stream: str, chunk: str) -> bool:
     if stream not in {"stdout", "stderr"} or not chunk:
         return False

@@ -20,6 +20,7 @@ services:
       POSTGRES_PASSWORD: branchvoice
       POSTGRES_DB: branchvoice
     volumes: [pgdata:/var/lib/postgresql/data]
+    ports: ["127.0.0.1:55432:5432"]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "branchvoice"]
       interval: 2s
@@ -51,6 +52,10 @@ services:
   dispatcher:
     <<: *cloud
     depends_on: *ready
+    environment:
+      DATABASE_URL: postgresql+psycopg://branchvoice:branchvoice@postgres/branchvoice
+      REDIS_URL: redis://redis:6379/0
+      BRANCHVOICE_EXECUTION_MODE: native
     command: python -m backend.cloud.dispatch
   worker:
     <<: *cloud

@@ -1,5 +1,6 @@
 """Deliver committed jobs to Celery. A crash after publish may redeliver safely."""
 import logging
+import os
 import time
 
 from kombu.exceptions import OperationalError as BrokerError
@@ -22,6 +23,9 @@ def dispatch_one():
             plan_job.apply_async(args=[str(job_id)], retry=False)
             conn.execute(text("UPDATE jobs SET dispatch_pending = false WHERE id = :id"), {"id": job_id})
             return True
+
+        if os.environ.get("BRANCHVOICE_EXECUTION_MODE", "native") != "celery":
+            return False
 
         job_id = conn.scalar(text("""
             SELECT id FROM jobs WHERE execution_dispatch_pending ORDER BY created_at

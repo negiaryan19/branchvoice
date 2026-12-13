@@ -5,7 +5,9 @@ from uuid import UUID
 import httpx
 import pytest
 
-from backend.cloud.db import claim_execution, events_after, finish_execution, record_execution_log
+from sqlalchemy import text
+
+from backend.cloud.db import claim_next_execution, engine, events_after, finish_execution, record_execution_log
 
 BASE = "http://cloud-api:8800/api/v1/"
 SHA = "c" * 40
@@ -29,7 +31,7 @@ def client():
 def pending_approval(client, suffix):
     response = client.post("jobs", json={
         "input_text": "backend tests chalao",
-        "repo_context": {"repo": f"FlowCast-{suffix}", "branch": "main", "commit_sha": SHA},
+        "repo_context": {"repo": f"/tmp/FlowCast-{suffix}", "branch": "main", "commit_sha": SHA},
     })
     assert response.status_code == 202
     job_id = response.json()["id"]
@@ -53,10 +55,18 @@ def test_approved_receipt_claim_finish_and_replay_are_idempotent(client):
     assert first["commit_sha"] == SHA
     assert first["command"] == "pytest tests/backend -q"
 
-    claimed = claim_execution(UUID(job_id))
+    claimed = claim_next_execution()
     assert claimed is not None
     assert claimed["status"] == "RUNNING"
-    assert claim_execution(UUID(job_id)) is None
+    assert claim_next_execution() is None
+    with engine.begin() as conn:
+        conn.execute(text("""
+            UPDATE execution_receipts SET started_at = now() - interval '4 minutes'
+            WHERE id = :receipt_id
+        """), {"receipt_id": claimed["receipt_id"]})
+    recovered = claim_next_execution()
+    assert recovered is not None
+    assert recovered["receipt_id"] == claimed["receipt_id"]
     assert record_execution_log(UUID(job_id), claimed["receipt_id"], "stdout", "collecting tests\n")
     assert record_execution_log(UUID(job_id), claimed["receipt_id"], "stderr", "warning\n")
 
@@ -74,7 +84,7 @@ def test_approved_receipt_claim_finish_and_replay_are_idempotent(client):
     assert len(events_after(UUID(job_id), 0)) == event_count
     assert [row["event_type"] for row in events_after(UUID(job_id), 0)] == [
         "QUEUED", "PLANNING", "AWAITING_APPROVAL", "APPROVED", "EXECUTING",
-        "EXECUTION_LOG", "EXECUTION_LOG", "VERIFIED"
+        "EXECUTION_RECOVERED", "EXECUTION_LOG", "EXECUTION_LOG", "VERIFIED"
     ]
 
 

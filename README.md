@@ -189,11 +189,24 @@ receipt, including exact exit code and SHA. A nonzero test exit is still a
 `VERIFIED` receipt because the failure evidence is real; runner or stale-checkout
 errors become `FAILED` or `STALE`.
 
-The Compose worker cannot see arbitrary Mac paths by default. Run the worker
-natively in the same trusted Mac environment as the selected checkout and local
-BranchVoice data directory, or mount only an explicitly selected checkout and
-Docker socket into a dedicated worker. Never mount the home directory or host
-credential folders. Relative demo repository labels remain approval-only.
+The Compose worker cannot see arbitrary Mac paths and the dispatcher defaults to
+native execution mode. Start the trusted worker on the Mac with explicit workspace
+roots. The development Postgres service is exposed only on loopback port `55432`:
+
+```bash
+export DATABASE_URL='postgresql+psycopg://branchvoice:branchvoice@127.0.0.1:55432/branchvoice'
+export BRANCHVOICE_WORKSPACE_ROOTS="$HOME/Developer:$HOME/Projects"
+.venv/bin/python -m backend.cloud.native_worker
+```
+
+Each root must already exist and be absolute. The worker claims only receipts with
+absolute repository paths inside those roots. It refuses dirty, moved-branch, stale
+SHA, and saved-command mismatches before execution. A duplicate worker cannot claim
+the same pending receipt; an execution left `RUNNING` for more than three minutes
+is reclaimed because the isolated runner has a hard 90-second limit. Never include
+the home directory, `.ssh`, `.aws`, or credential folders in workspace roots.
+Relative demo repository labels remain approval-only. Docker receives only the
+read-only repository snapshot and the fixed check command, never host credentials.
 
 ## Voice transcription (development)
 
