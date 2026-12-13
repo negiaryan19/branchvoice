@@ -342,10 +342,8 @@ def test_populated_0002_database_upgrade_recovery_and_missing_evidence(monkeypat
             )
 
         command.upgrade(cfg, "head")
-        assert (
-            db.connect().execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            == "0003"
-        )
+        with db.connect() as conn:
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0004"
 
         monkeypatch.setattr(storage, "engine", db)
 
