@@ -41,12 +41,8 @@ function App() {
     }).catch(() => setCloud('offline')).finally(() => clearTimeout(timer))
     return () => { controller.abort(); clearTimeout(timer) }
   }, [])
-  const startDemo = () => {
-    studio.dispatch({type:'reset'})
-    studio.dispatch({type:'load-example'})
-    location.hash='/workspace'
-  }
-  const content = route === 'landing' ? <LandingPage startDemo={startDemo}/> : route === 'login' ? <LoginPage enter={studio.enter}/> : <StudioShell view={route} profile={studio.profile} cloud={cloud}>{route === 'workspace' ? <WorkspacePage studio={studio}/> : route === 'history' ? <HistoryPage studio={studio}/> : <IntegrationsPage cloud={cloud}/>}</StudioShell>
+  const startDemo = () => { location.hash='/workspace' }
+  const content = route === 'landing' ? <LandingPage startDemo={startDemo}/> : route === 'login' ? <LoginPage enter={studio.enter}/> : <StudioShell view={route} profile={studio.profile} cloud={cloud}>{route === 'workspace' ? <WorkspacePage/> : route === 'history' ? <HistoryPage studio={studio}/> : <IntegrationsPage cloud={cloud}/>}</StudioShell>
   return <MotionConfig reducedMotion="user"><motion.div key={route} initial={{opacity:0}} animate={{opacity:1}} transition={{duration:.18}}>{content}</motion.div></MotionConfig>
 }
 createRoot(document.getElementById('root')!).render(<App/> )

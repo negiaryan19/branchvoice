@@ -1,18 +1,19 @@
 # Manual setup and acceptance tasks
 
-This PR builds the UI only. You can use the entire sample without any provider
-account or API key. The tasks below prepare a future live product; creating an
-account or adding credentials alone will not connect this frontend.
+The workspace is wired to the local BranchVoice Cloud API. The tasks below cover
+human acceptance, provider accounts, trusted native execution, and deployment.
 
 ## 1. Review the UI now
 
 - [ ] Open `http://127.0.0.1:5174/cloud.html` after `npm run dev:cloud`.
 - [ ] Check landing, local profile/guest entry, Workspace, History and Integrations.
-- [ ] Use the example, reject a sample, then approve a passing and failing sample.
-- [ ] Edit the four PR blocks, copy, and paste into your editor. Confirm the sample
-  disclosure remains at the top. Save a sample, reload History, and reopen it.
+- [ ] Start the Compose stack, submit a SHA-pinned job, reopen its approval, reject
+  one job, and approve one job while a trusted worker is running.
+- [ ] Confirm SSE reconnect preserves the cursor and a final receipt shows the exact
+  command, commit SHA, runner, and exit code.
 - [ ] Try the microphone yourself: allow permission, speak, stop, then try denying
-  permission. The globe responds to volume only; no transcription is expected.
+  permission. Confirm successful speech lands in the command input and provider
+  failures remain actionable.
 - [ ] Confirm the microphone indicator ends when you leave Workspace or hide the tab.
 - [ ] Check keyboard-only navigation, browser zoom, reduced motion in system settings,
   and a real phone. Confirm readable text, reachable buttons and no page-wide overflow.
@@ -73,9 +74,10 @@ is only a browser profile and confers no authentication or authorization.
 
 Official guide: [Sarvam speech API choices](https://docs.sarvam.ai/api/api-guides-tutorials/speech-to-text/which-api-to-use).
 
-**Backend work still needed:** authenticated audio transport, transcription,
-language/keyterm handling, provider fallback and cancellation. The current
-microphone hook computes local amplitude only.
+The backend already provides audio upload, Groq Whisper transcription, alias and
+filler cleanup, structured intent, and optional local MLX fallback. Production
+still needs authentication, quotas, retention policy, cancellation, and provider
+monitoring.
 
 ## 5. Cloud execution and durable history
 
@@ -87,10 +89,10 @@ microphone hook computes local amplitude only.
 - [ ] After live wiring, verify reopen/approve/reject/reconnect against real
   commit-pinned jobs, including worker failure and moving branch HEAD.
 
-**Implementation still needed:** connecting this UI to authenticated jobs, SSE
-replay, durable approvals, server receipts and cloud history. Sandbox execution
-and receipt-backed GitHub publishing must be completed and verified separately.
-The current API badge only checks readiness; it does not imply these features work.
+The workspace already connects to jobs, SSE replay, durable approvals, and server
+receipts. A trusted native worker must be installed for absolute Mac repository
+paths because Compose cannot access arbitrary host paths. GitHub publishing still
+needs a configured MCP transport and credentials behind Sentinel approval.
 
 ## 6. Frontend deployment
 
