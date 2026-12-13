@@ -40,12 +40,23 @@ ASK_ACTIONS = {
     "shell_write",
     "mcp_github_pr",
 }
-KEYCHAIN_PATTERNS = (
-    "security find-generic-password",
-    "security find-internet-password",
-    "security dump-keychain",
-    "security export",
-)
+PROHIBITED_KEYCHAIN_SUBCOMMANDS = {
+    "find-generic-password",
+    "find-internet-password",
+    "dump-keychain",
+    "export",
+}
+SHELL_INTERPRETERS = {"sh", "bash", "zsh", "dash", "fish"}
+EVAL_FLAGS = {
+    "perl": {"-e"},
+    "ruby": {"-e"},
+    "node": {"-e", "--eval"},
+}
+INTERPRETER_WRAPPERS = {"command", "xargs", "nohup", "nice"}
+APPROVED_CHECK_COMMANDS = {
+    ("pytest", "-q"),
+    ("pytest", "tests/backend", "-q"),
+}
 SHELL_META = re.compile(r"(?:[;&|`<>]|\$\(|\$\{|\n|\r)")
 
 
@@ -94,19 +105,38 @@ def _command_tokens(command: str) -> tuple[str, ...] | None:
 
 def _destructive_command(tokens: tuple[str, ...], command: str) -> bool:
     lowered = command.casefold()
-    if any(pattern in lowered for pattern in KEYCHAIN_PATTERNS):
-        return True
     if any(term in lowered for term in ("~/.ssh", "/.ssh", "~/.aws", "/.aws", "/etc/", "/system/", ".env")):
         return True
     if not tokens:
         return False
     executable = Path(tokens[0]).name.casefold()
+    arguments = tuple(token.casefold() for token in tokens[1:])
+    if executable == "security" and any(
+        token in PROHIBITED_KEYCHAIN_SUBCOMMANDS for token in arguments
+    ):
+        return True
+    if _is_interpreter_evaluation(executable, arguments):
+        return True
+    if executable in INTERPRETER_WRAPPERS and any(
+        _is_interpreter_evaluation(Path(token).name.casefold(), arguments[index + 1 :])
+        for index, token in enumerate(arguments)
+    ):
+        return True
     if executable in {"sudo", "env", "printenv"}:
         return True
     if executable != "rm":
         return False
     flags = "".join(token.lstrip("-") for token in tokens[1:] if token.startswith("-"))
     return "r" in flags.casefold() and "f" in flags.casefold()
+
+
+def _is_interpreter_evaluation(executable: str, arguments: tuple[str, ...]) -> bool:
+    """Reject executable/flag pairs that evaluate an opaque command string."""
+    if executable in SHELL_INTERPRETERS:
+        return "-c" in arguments
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable):
+        return "-c" in arguments
+    return bool(EVAL_FLAGS.get(executable, set()).intersection(arguments))
 
 
 def _binding(proposal: ProposedAction, target: str | None) -> str:
@@ -181,6 +211,19 @@ class Sentinel:
                 target=canonical_target,
                 command=proposal.command,
                 commit_sha=proposal.commit_sha,
+            )
+
+        if proposal.action == "shell_write":
+            return self._deny(
+                proposal,
+                "Raw shell writes are not approval eligible; use a structured action",
+                canonical_target,
+            )
+        if proposal.action == "run_docker_check" and tokens not in APPROVED_CHECK_COMMANDS:
+            return self._deny(
+                proposal,
+                "Check command does not match the approval allowlist",
+                canonical_target,
             )
 
         if not proposal.target:
