@@ -5,6 +5,8 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
+from types import SimpleNamespace
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -108,7 +110,54 @@ def docker_command(client, row, snapshot, argv):
             "--entrypoint", argv[0], row["image"], *argv[1:]]
 
 
-def approve(run_id):
+def stream_process(cmd, cwd, env, on_output, timeout=90):
+    """Capture both streams while forwarding bounded chunks to durable event storage."""
+    process = subprocess.Popen(
+        cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    chunks = {"stdout": [], "stderr": []}
+    callback_failed = threading.Event()
+
+    def reader(name, pipe):
+        try:
+            while block := pipe.read(4096):
+                chunks[name].append(block)
+                try:
+                    on_output(name, block)
+                except Exception:  # execution may continue, but evidence cannot be certified
+                    callback_failed.set()
+        finally:
+            pipe.close()
+
+    threads = [
+        threading.Thread(target=reader, args=("stdout", process.stdout), daemon=True),
+        threading.Thread(target=reader, args=("stderr", process.stderr), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        return_code = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        for thread in threads:
+            thread.join(timeout=2)
+        raise subprocess.TimeoutExpired(
+            cmd, timeout, output=b"".join(chunks["stdout"]), stderr=b"".join(chunks["stderr"])
+        )
+    for thread in threads:
+        thread.join(timeout=2)
+    if callback_failed.is_set():
+        raise Problem("Live execution log could not be persisted.", 503)
+    return SimpleNamespace(
+        stdout=b"".join(chunks["stdout"]),
+        stderr=b"".join(chunks["stderr"]),
+        returncode=return_code,
+    )
+
+
+def approve(run_id, on_output=None):
     row = record(run_id)
     repo = Repository(row["repo"])
     argv = json.loads(row["argv"])
@@ -148,7 +197,11 @@ def approve(run_id):
             cmd, cwd, env = docker_command(docker, row, snapshot, argv), DATA, None
         with connect() as db:
             db.execute("UPDATE runs SET status='running', started_at=? WHERE id=?", (now().isoformat(), run_id))
-        result = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
+        result = (
+            stream_process(cmd, cwd, env, on_output)
+            if on_output is not None
+            else subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
+        )
         stdout, stderr, exit_code = result.stdout, result.stderr, result.returncode
         if docker and exit_code in (125, 126, 127):
             status, detail = "runner_error", "Docker or the configured executable returned a runner error. Inspect stderr."

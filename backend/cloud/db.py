@@ -78,6 +78,152 @@ def _format_approval_row(row) -> dict:
     }
 
 
+def _format_receipt_row(row) -> dict:
+    return {
+        "receipt_id": row["receipt_id"],
+        "job_id": row["job_id"],
+        "approval_id": row["approval_id"],
+        "step_id": row["step_id"],
+        "repo": row["repo"],
+        "branch": row["branch"],
+        "commit_sha": row["commit_sha"],
+        "command": row["command"],
+        "status": row["status"],
+        "runner": row["runner"],
+        "local_run_id": row["local_run_id"],
+        "exit_code": row["exit_code"],
+        "stdout": row["stdout"],
+        "stderr": row["stderr"],
+        "detail": row["detail"],
+        "created_at": row["created_at"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+    }
+
+
+def get_execution_receipt(job_id: UUID) -> dict:
+    with engine.connect() as conn:
+        row = conn.execute(text("""
+            SELECT id AS receipt_id, job_id, approval_id, step_id, repo, branch,
+                   commit_sha, command, status, runner, local_run_id, exit_code,
+                   stdout, stderr, detail, created_at, started_at, finished_at
+            FROM execution_receipts WHERE job_id = :job_id
+        """), {"job_id": job_id}).mappings().first()
+    if row is None:
+        if not exists(job_id):
+            raise ApprovalError("Unknown job", 404)
+        raise ApprovalError("No execution receipt exists for this job.", 404)
+    return _format_receipt_row(row)
+
+
+def claim_execution(job_id: UUID) -> dict | None:
+    """Claim one pending receipt. Duplicate worker delivery returns None."""
+    with engine.begin() as conn:
+        job = conn.execute(text("""
+            SELECT id, status FROM jobs WHERE id = :job_id FOR UPDATE
+        """), {"job_id": job_id}).mappings().first()
+        if job is None or job["status"] != JobState.APPROVED.value:
+            return None
+        row = conn.execute(text("""
+            SELECT id AS receipt_id, job_id, approval_id, step_id, repo, branch,
+                   commit_sha, command, status, runner, local_run_id, exit_code,
+                   stdout, stderr, detail, created_at, started_at, finished_at
+            FROM execution_receipts WHERE job_id = :job_id FOR UPDATE
+        """), {"job_id": job_id}).mappings().first()
+        if row is None or row["status"] != "PENDING":
+            return None
+        started_at = conn.scalar(text("""
+            UPDATE execution_receipts SET status = 'RUNNING', started_at = now()
+            WHERE id = :receipt_id AND status = 'PENDING' RETURNING started_at
+        """), {"receipt_id": row["receipt_id"]})
+        conn.execute(text("UPDATE jobs SET status = 'EXECUTING' WHERE id = :job_id"), {"job_id": job_id})
+        conn.execute(text("UPDATE job_steps SET status = 'EXECUTING' WHERE id = :step_id"), {"step_id": row["step_id"]})
+        append_event(conn, job_id, JobState.EXECUTING, {
+            "receipt_id": str(row["receipt_id"]),
+            "commit_sha": row["commit_sha"],
+            "command": row["command"],
+        })
+        return _format_receipt_row({**row, "status": "RUNNING", "started_at": started_at})
+
+
+def record_execution_log(job_id: UUID, receipt_id: UUID, stream: str, chunk: str) -> bool:
+    if stream not in {"stdout", "stderr"} or not chunk:
+        return False
+    with engine.begin() as conn:
+        job = conn.execute(text("SELECT id FROM jobs WHERE id = :job_id FOR UPDATE"), {"job_id": job_id}).first()
+        if job is None:
+            return False
+        running = conn.scalar(text("""
+            SELECT 1 FROM execution_receipts
+            WHERE id = :receipt_id AND job_id = :job_id AND status = 'RUNNING'
+        """), {"receipt_id": receipt_id, "job_id": job_id})
+        if running != 1:
+            return False
+        append_event(conn, job_id, "EXECUTION_LOG", {
+            "receipt_id": str(receipt_id), "stream": stream, "text": chunk,
+        })
+    return True
+
+
+def finish_execution(
+    job_id: UUID,
+    receipt_id: UUID,
+    status: str,
+    *,
+    runner: str | None = None,
+    local_run_id: str | None = None,
+    exit_code: int | None = None,
+    stdout: str = "",
+    stderr: str = "",
+    detail: str = "",
+) -> dict:
+    if status not in {"COMPLETED", "FAILED", "STALE"}:
+        raise ValueError("Invalid execution receipt status")
+    job_status = JobState.VERIFIED.value if status == "COMPLETED" else JobState.FAILED.value
+    with engine.begin() as conn:
+        job = conn.execute(text("SELECT id, status FROM jobs WHERE id = :job_id FOR UPDATE"), {"job_id": job_id}).mappings().first()
+        if job is None:
+            raise ApprovalError("Unknown job", 404)
+        row = conn.execute(text("""
+            SELECT id AS receipt_id, job_id, approval_id, step_id, repo, branch,
+                   commit_sha, command, status, runner, local_run_id, exit_code,
+                   stdout, stderr, detail, created_at, started_at, finished_at
+            FROM execution_receipts WHERE id = :receipt_id AND job_id = :job_id FOR UPDATE
+        """), {"receipt_id": receipt_id, "job_id": job_id}).mappings().first()
+        if row is None:
+            raise ApprovalError("Execution receipt not found for this job.", 404)
+        if row["status"] != "RUNNING" or job["status"] != JobState.EXECUTING.value:
+            return _format_receipt_row(row)
+        finished_at = conn.scalar(text("""
+            UPDATE execution_receipts
+            SET status = :status, runner = :runner, local_run_id = :local_run_id,
+                exit_code = :exit_code, stdout = :stdout, stderr = :stderr,
+                detail = :detail, finished_at = now()
+            WHERE id = :receipt_id RETURNING finished_at
+        """), {
+            "status": status, "runner": runner, "local_run_id": local_run_id,
+            "exit_code": exit_code, "stdout": stdout, "stderr": stderr,
+            "detail": detail, "receipt_id": receipt_id,
+        })
+        conn.execute(text("UPDATE jobs SET status = :status WHERE id = :job_id"), {"status": job_status, "job_id": job_id})
+        conn.execute(text("UPDATE job_steps SET status = :status WHERE id = :step_id"), {"status": job_status, "step_id": row["step_id"]})
+        payload = {
+            "receipt_id": str(receipt_id),
+            "commit_sha": row["commit_sha"],
+            "command": row["command"],
+            "receipt_status": status,
+            "exit_code": exit_code,
+            "detail": detail,
+        }
+        append_event(conn, job_id, job_status, payload)
+        return _format_receipt_row({
+            **row, "status": status, "runner": runner,
+            "local_run_id": local_run_id, "exit_code": exit_code,
+            "stdout": stdout, "stderr": stderr, "detail": detail,
+            "finished_at": finished_at,
+        })
+
+
 def _diagnose_missing_evidence(conn, job_row) -> str:
     ctx = job_row["repo_context_json"] or {}
     step = conn.execute(text("""
@@ -226,8 +372,29 @@ def decide_approval(job_id: UUID, approval_id: UUID, decision: str) -> tuple[dic
         """), {"step_status": next_step_status, "step_id": step_row["id"]})
 
         conn.execute(text("""
-            UPDATE jobs SET status = :job_status WHERE id = :job_id
-        """), {"job_status": next_job_status, "job_id": job_id})
+            UPDATE jobs
+            SET status = :job_status,
+                execution_dispatch_pending = :execution_pending
+            WHERE id = :job_id
+        """), {
+            "job_status": next_job_status,
+            "execution_pending": decision == "APPROVED" and os.path.isabs(approval["repo"]),
+            "job_id": job_id,
+        })
+
+        if decision == "APPROVED":
+            conn.execute(text("""
+                INSERT INTO execution_receipts (
+                    id, job_id, approval_id, step_id, repo, branch, commit_sha, command, status
+                ) VALUES (
+                    :id, :job_id, :approval_id, :step_id, :repo, :branch, :commit_sha, :command, 'PENDING'
+                ) ON CONFLICT (job_id) DO NOTHING
+            """), {
+                "id": uuid4(), "job_id": job_id, "approval_id": approval_id,
+                "step_id": step_row["id"], "repo": approval["repo"],
+                "branch": approval["branch"], "commit_sha": approval["commit_sha"],
+                "command": approval["command"],
+            })
 
         append_event(conn, job_id, next_job_status, {
             "approval_id": str(approval_id),

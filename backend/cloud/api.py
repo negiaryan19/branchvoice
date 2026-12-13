@@ -21,7 +21,16 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from .celery_app import broker_url
-from .db import ApprovalError, create_job, decide_approval, engine, events_after, exists, get_job_approval
+from .db import (
+    ApprovalError,
+    create_job,
+    decide_approval,
+    engine,
+    events_after,
+    exists,
+    get_execution_receipt,
+    get_job_approval,
+)
 from .voice import build_voice_intent
 
 logger = logging.getLogger(__name__)
@@ -87,6 +96,27 @@ VoiceAction = Literal[
 ]
 
 
+class ExecutionReceiptResponse(BaseModel):
+    receipt_id: UUID
+    job_id: UUID
+    approval_id: UUID
+    step_id: int
+    repo: str
+    branch: str
+    commit_sha: str
+    command: str
+    status: Literal["PENDING", "RUNNING", "COMPLETED", "FAILED", "STALE"]
+    runner: str | None
+    local_run_id: str | None
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    detail: str
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
 class VoiceTranscriptionResponse(BaseModel):
     raw_text: str
     clean_text: str
@@ -113,7 +143,7 @@ def health():
 
 def check_schema():
     with engine.connect() as conn:
-        return conn.scalar(text("SELECT version_num FROM alembic_version")) == "0003"
+        return conn.scalar(text("SELECT version_num FROM alembic_version")) == "0004"
 
 
 @app.get("/api/v1/ready")
@@ -312,6 +342,14 @@ async def stream_events(redis, job_id: UUID, cursor: int) -> AsyncIterator[str]:
                 continue
             if not await subscription.get_message(ignore_subscribe_messages=True, timeout=2.0):
                 yield ": keep-alive\n\n"
+
+
+@app.get("/api/v1/jobs/{job_id}/receipt", response_model=ExecutionReceiptResponse)
+async def get_receipt(job_id: UUID):
+    try:
+        return await to_thread.run_sync(get_execution_receipt, job_id)
+    except ApprovalError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
 
 
 @app.get("/api/v1/jobs/{job_id}/events")
