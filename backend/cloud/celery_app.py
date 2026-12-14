@@ -76,3 +76,16 @@ def plan_job(job_id):
     job_id = UUID(job_id)
     advance(job_id, JobState.QUEUED, JobState.PLANNING)
     advance(job_id, JobState.PLANNING, JobState.AWAITING_APPROVAL)
+
+
+@app.task(autoretry_for=(OperationalError,), retry_backoff=True, max_retries=2)
+def execute_approved_job(job_id):
+    from .execution import run_approved_execution
+
+    job_id = UUID(job_id)
+    result = run_approved_execution(job_id)
+    if result is not None:
+        try:
+            notifications.publish(f"job:{job_id}", result["status"])
+        except RedisError:
+            logger.warning("Execution event committed for %s; subscribers will catch up from PostgreSQL", job_id)

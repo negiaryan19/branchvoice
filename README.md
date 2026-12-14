@@ -174,6 +174,40 @@ docker compose run --rm cloud-test
 Stop the development stack with `docker compose down`. Named volumes retain
 the jobs, approvals and queue.
 
+## Approved cloud execution and receipts
+
+Alembic `0004` adds one durable execution receipt per approved step and a
+separate execution dispatch outbox. Rejection creates no receipt. Approvals for
+an absolute local repository path are dispatched idempotently; the worker checks
+that the checkout is clean and that branch, `HEAD`, saved command, and approved
+commit SHA still match before calling the existing `checks.py` runner. The runner
+retains its 90-second limit, read-only snapshot, credential-free environment and
+`--network=none` Docker isolation. Stdout and stderr are bounded and appended as
+ordered `EXECUTION_LOG` events, so reconnecting with `Last-Event-ID` replays the
+same evidence. `GET /api/v1/jobs/{job_id}/receipt` returns the pinned final
+receipt, including exact exit code and SHA. A nonzero test exit is still a
+`VERIFIED` receipt because the failure evidence is real; runner or stale-checkout
+errors become `FAILED` or `STALE`.
+
+The Compose worker cannot see arbitrary Mac paths and the dispatcher defaults to
+native execution mode. Start the trusted worker on the Mac with explicit workspace
+roots. The development Postgres service is exposed only on loopback port `55432`:
+
+```bash
+export DATABASE_URL='postgresql+psycopg://branchvoice:branchvoice@127.0.0.1:55432/branchvoice'
+export BRANCHVOICE_WORKSPACE_ROOTS="$HOME/Developer:$HOME/Projects"
+.venv/bin/python -m backend.cloud.native_worker
+```
+
+Each root must already exist and be absolute. The worker claims only receipts with
+absolute repository paths inside those roots. It refuses dirty, moved-branch, stale
+SHA, and saved-command mismatches before execution. A duplicate worker cannot claim
+the same pending receipt; an execution left `RUNNING` for more than three minutes
+is reclaimed because the isolated runner has a hard 90-second limit. Never include
+the home directory, `.ssh`, `.aws`, or credential folders in workspace roots.
+Relative demo repository labels remain approval-only. Docker receives only the
+read-only repository snapshot and the fixed check command, never host credentials.
+
 ## Voice transcription (development)
 
 The Cloud Studio records up to 60 seconds of audio in the browser and sends it
