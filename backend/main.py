@@ -1,22 +1,61 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Annotated
+from urllib.parse import urlsplit
 import json
+import os
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import checks
+from . import agent_api, checks, pr_review, task_eval_api, tasks
 from .drafts import draft
 from .repository import Problem, Repository
 from .storage import DEMO, ROOT, connect, initialize, saved_command, demo_command
+
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+DEFAULT_DEV_ORIGINS = (
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "http://[::1]:5173",
+)
+
+
+def _format_origin(scheme: str, hostname: str, port: int | None) -> str:
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
+
+
+def _configured_dev_origins() -> set[str]:
+    raw = os.environ.get("BRANCHVOICE_DEV_ORIGINS")
+    candidates = DEFAULT_DEV_ORIGINS if raw is None else tuple(
+        item.strip() for item in raw.split(",") if item.strip()
+    )
+    allowed: set[str] = set()
+    for item in candidates:
+        try:
+            parsed = urlsplit(item)
+            port = parsed.port
+        except ValueError:
+            continue
+        if (
+            parsed.scheme == "http"
+            and parsed.hostname in LOOPBACK_HOSTS
+            and parsed.path in ("", "/")
+            and not parsed.query
+            and not parsed.fragment
+        ):
+            allowed.add(_format_origin(parsed.scheme, parsed.hostname, port))
+    return allowed
 
 
 @asynccontextmanager
 async def lifespan(app):
     initialize()
+    tasks.initialize_tasks()
+    agent_api.get_default_store().mark_restarted()
     # Single local worker; never replay an approval after a service restart.
     with connect() as db:
         db.execute("""UPDATE runs SET status='interrupted', finished_at=?, detail='Backend restarted.'
@@ -25,21 +64,27 @@ async def lifespan(app):
 
 
 app = FastAPI(title="BranchVoice", lifespan=lifespan, docs_url=None, redoc_url=None)
+app.include_router(tasks.router)
+app.include_router(task_eval_api.router)
+app.include_router(agent_api.router)
+app.include_router(pr_review.router)
 
 
 @app.middleware("http")
 async def local_only(request: Request, call_next):
-    allowed = {"localhost", "127.0.0.1", "::1"}
-    if request.url.hostname not in allowed:
+    if request.url.hostname not in LOOPBACK_HOSTS:
         return JSONResponse({"detail": "Local requests only."}, status_code=403)
+    own_origin = _format_origin("http", request.url.hostname, request.url.port)
+    allowed_origins = {own_origin} | _configured_dev_origins()
     origin = request.headers.get("origin")
-    if origin and origin not in {f"http://{host}:{port}" for host in ("127.0.0.1", "localhost", "[::1]")
-                                 for port in (5173, 8000)}:
+    if origin and origin not in allowed_origins:
         return JSONResponse({"detail": "Cross-origin requests are disabled."}, status_code=403)
     if request.headers.get("sec-fetch-site") == "cross-site":
         return JSONResponse({"detail": "Cross-site requests are disabled."}, status_code=403)
-    if request.method == "POST" and request.headers.get("content-type", "").split(";")[0] != "application/json":
-        return JSONResponse({"detail": "Use a JSON request."}, status_code=415)
+    if request.method == "POST":
+        media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            return JSONResponse({"detail": "Use a JSON request."}, status_code=415)
     response = await call_next(request)
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
