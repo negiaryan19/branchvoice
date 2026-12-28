@@ -3,6 +3,7 @@ import os
 import sqlite3
 import sys
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,10 +11,25 @@ DATA = Path(os.environ.get("BRANCHVOICE_DATA", ROOT / ".branchvoice")).expanduse
 DEMO = DATA / "demo" / "forecast-demo"
 FIXTURE_CHECK = ROOT / "fixtures" / "check.py"
 
+_DATA_OVERRIDE: ContextVar[Path | None] = ContextVar("branchvoice_data_override", default=None)
+
+
+def current_data() -> Path:
+    return _DATA_OVERRIDE.get() or DATA
+
+
+@contextmanager
+def use_data(path: Path):
+    token = _DATA_OVERRIDE.set(Path(path))
+    try:
+        yield
+    finally:
+        _DATA_OVERRIDE.reset(token)
+
 
 @contextmanager
 def connect():
-    db = sqlite3.connect(DATA / "branchvoice.sqlite3", timeout=10)
+    db = sqlite3.connect(current_data() / "branchvoice.sqlite3", timeout=10)
     db.row_factory = sqlite3.Row
     try:
         with db:
@@ -23,7 +39,7 @@ def connect():
 
 
 def initialize():
-    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    current_data().mkdir(mode=0o700, parents=True, exist_ok=True)
     with connect() as db:
         db.executescript("""
             PRAGMA journal_mode=WAL;

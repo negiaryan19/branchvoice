@@ -110,7 +110,7 @@ function App() {
   return <>
     <header className="top"><div className="top-inner">
       <div className="brand"><span className="brand-glyph" aria-hidden="true"><i/><i/><i/><i/></span>BranchVoice</div>
-      <span className="top-tag"><i className="dot"/>Local workspace</span>
+      <a className="top-tag" href="/tasks"><i className="dot"/>Task desk</a>
     </div></header>
     <main>
       <div className="page-head"><h1>PR workspace</h1></div>

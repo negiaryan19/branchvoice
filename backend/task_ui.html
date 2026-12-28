@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Task desk · BranchVoice</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#162d2c;--green:#086b54;--line:#dde4df;--dim:#526761;--mint:#e1f4ea}
+body{margin:0;color:var(--ink);background:#f6f8f5;font:15px/1.5 system-ui,sans-serif}
+header{border-bottom:1px solid var(--line);background:white}
+nav,main{width:min(100% - 36px,1024px);margin:auto}
+nav,.row,.tools,.brand,.chips,.tabs{display:flex;align-items:center;gap:10px}
+nav,.row{justify-content:space-between}
+nav{height:72px}.brand{font-size:20px;font-weight:720;letter-spacing:-.65px}
+#mode{font-size:13px;color:var(--green);background:var(--mint);padding:6px 12px;border-radius:30px}
+main{padding:42px 0}h1,h2,p{margin:0}h1{font-size:clamp(32px,5vw,44px);letter-spacing:-1.5px;line-height:1.2}
+h2{font-size:19px;letter-spacing:-.45px}p,small,time{color:var(--dim)}small,time{font-size:13px}
+form,section,dialog{background:white;border:1px solid var(--line);border-radius:18px;padding:22px}
+form{margin-top:22px;box-shadow:0 8px 30px #122d2607;border-color:#c4d8ce}
+textarea{font:inherit;font-size:19px;width:100%;resize:vertical;border:0;color:inherit;background:white;min-height:72px;padding:4px}
+textarea::placeholder{color:#72827c}button,select{display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;border:1px solid var(--line);background:#fff;padding:10px 14px;color:inherit;font:inherit;font-size:14px;border-radius:10px;font-weight:550}
+button:hover,select:hover{background:#f1f7f3}
+.primary{background:var(--green);color:white;border-color:var(--green);padding:11px 19px}.primary:hover{background:#045540}
+button:disabled{opacity:.5;cursor:default}.tools,.chips{flex-wrap:wrap}.tools{justify-content:space-between;border-top:1px solid var(--line);padding-top:14px}
+.chips{gap:6px}.chips button,.tabs button{padding:6px 10px;font-size:13px;border-radius:18px}
+.chips button{background:transparent;border-style:dashed}.chips button:hover{background:white}
+#notice{margin:13px 2px 18px;min-height:22px;font-size:14px}#notice.error{color:#9b372b}
+.grid{display:grid;grid-template-columns:1.35fr 1fr;gap:18px}section{min-width:0}
+.tabs{gap:3px;margin:14px 0}.tabs button{border:0;color:var(--dim)}.tabs .on{background:var(--mint);color:var(--green)}
+.empty{text-align:center;padding:30px 8px;color:var(--dim);font-size:14px}
+#ledger{margin-top:14px}.task,details{border-top:1px solid var(--line);padding:14px 0;overflow-wrap:anywhere}
+.task{display:flex;align-items:center;gap:10px}.task b{font-weight:500;flex:1}.task button{color:var(--green);font-size:13px;padding:7px 9px}
+.done b{text-decoration:line-through;color:var(--dim)}
+summary{cursor:pointer;font-size:14px}summary small{display:block;margin-left:15px}
+pre{white-space:pre-wrap;font-size:12px;background:#f6f8f5;padding:10px;border-radius:10px}
+dialog{width:min(420px,92%);color:inherit}dialog::backdrop{background:#122a28a0}dialog strong{display:block;margin:16px 0;overflow-wrap:anywhere}
+dialog .row{margin-top:20px}#count{color:var(--green)}#speech{display:block;margin:9px 0 0}
+@media(max-width:760px){.grid{grid-template-columns:1fr}main{padding:24px 0}form,section{padding:16px}.tools .primary{flex:1}nav{height:62px}#mode{font-size:12px}.row{flex-wrap:wrap}}
+</style>
+<header><nav><div class="brand">
+<svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="10" fill="#086b54"/><path d="M9 15v5m5-11v16m5-12v8m5-11v14" stroke="#e3ffdb" stroke-width="2.6" stroke-linecap="round"/></svg>
+BranchVoice</div><span id="mode">Connecting…</span></nav></header>
+<main>
+<h1>Task desk</h1>
+<p>Type or speak in English or Hinglish. You confirm every completion.</p>
+<form id="compose">
+<textarea id="text" rows="2" maxlength="500" required aria-label="Task command" placeholder="What would you like to do?"></textarea>
+<div class="tools">
+<div class="chips">
+<button type="button">Add task Buy milk</button><button type="button">Mere tasks dikhao</button><button type="button">Task 1 complete karo</button>
+</div>
+<div class="row">
+<select id="language" aria-label="Speech language"><option value="en-IN">EN · India</option><option value="hi-IN">हिन्दी</option></select>
+<button type="button" id="mic"><svg width="16" height="18" viewBox="0 0 16 18" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="5" y="1" width="6" height="10" rx="3"/><path d="M2 8a6 6 0 0 0 12 0M8 14v3M5 17h6"/></svg><span>Speak</span></button>
+<button class="primary" id="send" type="submit">Run</button>
+</div></div>
+<small id="speech">Your browser may send audio to its speech service. Review the transcript before running.</small>
+</form>
+<p role="status" id="notice"></p>
+<div class="grid">
+<section><div class="row"><h2>My tasks</h2><small id="count"></small></div>
+<div class="tabs"><button data-filter="all">All</button><button data-filter="open">Open</button><button data-filter="completed">Completed</button></div>
+<div id="items"></div></section>
+<section><div class="row"><h2>Receipts</h2><small>Latest 20</small></div><div id="ledger"></div></section>
+</div>
+</main>
+<dialog id="approval" aria-labelledby="question"><h2 id="question">Complete this task?</h2>
+<strong id="preview"></strong><p id="expiry"></p>
+<div class="row"><button id="cancel" autofocus>Cancel</button><button class="primary" id="confirm">Confirm completion</button></div>
+</dialog>
+<script>
+const $=id=>document.getElementById(id)
+const make=(tag,text,cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;return e}
+let state, filter='all', source='text', pending, busy=false, recording=false
+const notice=(message,error=false)=>{$('notice').textContent=message;$('notice').className=error?'error':''}
+const clock=t=>new Date(t*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})
+async function api(path='',data){
+  const r=await fetch('/api/tasks'+path,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{})
+  const result=await r.json()
+  if(!r.ok)throw Error(typeof result.detail==='string'?result.detail:'Check the command and try again.')
+  return result
+}
+function draw(){
+  $('items').replaceChildren();$('ledger').replaceChildren()
+  $('count').textContent=state.tasks.filter(t=>t.status==='open').length+' open'
+  document.querySelectorAll('.tabs button').forEach(b=>b.className=b.dataset.filter===filter?'on':'')
+  for(const t of state.tasks.filter(t=>filter==='all'||filter===t.status)){
+    const done=t.status==='completed',el=make('div','','task'+(done?' done':''))
+    el.append(make('small','#'+t.id),make('b',t.title))
+    if(done)el.append(make('small','✓ Done'))
+    else{
+      const btn=make('button','Complete')
+      btn.onclick=()=>{if(!busy&&!recording){$('text').value='Complete task #'+t.id;source='text';$('compose').requestSubmit()}}
+      el.append(btn)
+    }
+    $('items').append(el)
+  }
+  if(!$('items').childElementCount)$('items').append(make('p',state.tasks.length?'No tasks in this view.':'Add your first task using the command box.','empty'))
+  for(const r of state.receipts){
+    const el=make('details',''),result=r.result
+    const label=r.action==='listed'?'Listed '+result.tasks.length+' · '+result.filter:
+      (r.action==='created'?'Created':'Completed')+' #'+result.id+' · '+result.title
+    const title=make('summary',label)
+    title.append(make('small','Receipt '+r.id+' · '+r.source+' · '+clock(r.recorded)))
+    el.append(title,make('pre',JSON.stringify(result,null,2)));$('ledger').append(el)
+  }
+  if(!state.receipts.length)$('ledger').append(make('p','Verified results will appear here.','empty'))
+}
+async function refresh(){
+  state=await api()
+  $('mode').textContent=state.mode==='claude'?'Claude · API':'Offline rules'
+  draw()
+}
+function lock(on){
+  busy=on
+  for(const id of ['send','confirm','cancel','text'])$(id).disabled=on||recording
+  $('mic').disabled=on||!Speech
+  document.querySelectorAll('.chips button').forEach(b=>b.disabled=on||recording)
+}
+$('compose').onsubmit=async e=>{
+  e.preventDefault()
+  const text=$('text').value.trim()
+  if(!text||busy||recording||pending||!state)return
+  lock(true);notice('Checking command…')
+  try{
+    const result=await api('/command',{text,source})
+    if(result.pending){
+      pending=result.pending
+      $('preview').textContent='#'+pending.task.id+' · '+pending.task.title
+      $('expiry').textContent='This request expires at '+clock(pending.expires)+'.'
+      notice('Waiting for your confirmation. The task is still open.')
+      $('approval').showModal()
+    }else{
+      const r=result.receipt
+      filter=r.action==='listed'?r.result.filter:'all'
+      notice(r.action==='listed'?'Found '+r.result.tasks.length+(r.result.tasks.length===1?' task.':' tasks.'):'Created #'+r.result.id+' · '+r.result.title)
+      $('text').value='';source='text'
+      await refresh()
+    }
+  }catch(err){notice(err.message+' Check the task list before retrying.',true)}
+  finally{lock(false)}
+}
+async function decide(decision){
+  if(!pending||busy)return
+  lock(true)
+  try{
+    const result=await api('/decision',{token:pending.token,decision})
+    notice(result.cancelled?'Cancelled. No task was changed.':'Verified completion of #'+result.receipt.result.id+'.')
+  }catch(err){notice(err.message,true)}
+  finally{
+    pending=null;$('approval').close();$('text').value='';source='text'
+    try{await refresh()}catch{notice('Could not refresh. Reload to check the saved state.',true)}
+    lock(false)
+  }
+}
+$('cancel').onclick=()=>decide('cancel');$('confirm').onclick=()=>decide('confirm')
+$('approval').oncancel=e=>{e.preventDefault();decide('cancel')}
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{if(state){filter=b.dataset.filter;draw()}})
+document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>{source='text';$('text').value=b.textContent;$('text').focus()})
+$('text').oninput=()=>{if(!$('text').value)source='text'}
+const Speech=window.SpeechRecognition||window.webkitSpeechRecognition
+let recognition
+function endSpeech(){recording=false;$('mic').querySelector('span').textContent='Speak';lock(false)}
+if(!Speech)$('speech').textContent='Voice unavailable in this browser. Type here or use your keyboard’s dictation.'
+$('mic').onclick=()=>{
+  if(recording){recognition.stop();return}
+  try{
+    recognition=new Speech();recognition.lang=$('language').value;recognition.interimResults=false
+    recognition.onresult=e=>{
+      $('text').value=e.results[0][0].transcript;source='voice'
+      notice('Review the transcript, edit if needed, then press Run.')
+    }
+    recognition.onerror=()=>notice('Speech unavailable. Check microphone access or type your command.',true)
+    recognition.onend=endSpeech
+    recording=true;lock(false);$('mic').querySelector('span').textContent='Stop'
+    notice('Listening…');recognition.start()
+  }catch{endSpeech();notice('Speech unavailable. Type your command instead.',true)}
+}
+lock(true)
+refresh().then(()=>{lock(false);notice(state.mode==='claude'?'Commands go to Claude. Approvals stay local.':'Using local command patterns. Try one of the examples above.')}).catch(e=>notice(e.message,true))
+</script>
+</html>

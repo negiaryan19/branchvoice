@@ -1,5 +1,7 @@
 # BranchVoice
 
+**Phase 1 task desk** · [Run the three-tool agent](PHASE1.md) at `/tasks`. See the [20-command offline evaluation](TASK_RESULTS.md). The original PR workflow is still available at `/` after the frontend build.
+
 BranchVoice prepares a Markdown PR description from a local Git comparison and, optionally, a check you approve. This first version accepts typed English or Hinglish in a local web UI. It runs on your Mac through a browser.
 
 ## Start on your Mac
