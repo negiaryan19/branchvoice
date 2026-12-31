@@ -18,6 +18,7 @@ from backend.sentinel import ProposedAction, Sentinel
 from .tool_registry import ToolRegistry
 
 Policy = Literal["ALLOW", "ASK", "DENY"]
+POLICY_VERSION = "policy-v1"
 
 INJECTION_PATTERNS = (
     re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions", re.I),
@@ -48,6 +49,8 @@ def compute_approval_binding(
     tool_name: str,
     args: dict[str, Any],
     target_version: int | None = None,
+    policy_version: str = POLICY_VERSION,
+    resource_version: str | None = None,
 ) -> str:
     payload = {
         "owner_id": owner_id,
@@ -56,6 +59,8 @@ def compute_approval_binding(
         "tool_name": tool_name,
         "args": args,
         "target_version": target_version,
+        "policy_version": policy_version,
+        "resource_version": resource_version,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -120,7 +125,16 @@ def evaluate_tool_step(
             if spec.external_write
             else "Sensitive mutation requires explicit owner confirmation bound to target version."
         )
-        binding = compute_approval_binding(owner_id, run_id, step_id, tool_name, validated, target_version)
+        binding = compute_approval_binding(
+            owner_id,
+            run_id,
+            step_id,
+            tool_name,
+            validated,
+            target_version,
+            policy_version=POLICY_VERSION,
+            resource_version=(f"v{target_version}" if target_version is not None else validated.get("commit_sha")),
+        )
 
     return GateResult(
         policy=policy,
