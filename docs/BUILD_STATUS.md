@@ -14,7 +14,7 @@ Updated: 2026-12-29 (Phase 4.1 / PR #15 hardening; local macOS session, Python `
 | Phase 3 & 3.5 | Idempotent `request_id`, duplicate-title choices, frozen 40 (`claude_batch_a` 20 + `claude_batch_b` 20), independent `unseen_30` (30), separate tool/arg/auth/wrong-target/dup/latency/token/cost metrics, real-mic vs simulated provenance | **PASS** (offline & mocked SDK usage) / **UNTESTED** (live Claude & real mic) | Batch A: `20/20`. Batch B: `20/20`. Unseen 30 (offline rules, un-tuned): **`8/30`** (`tool=9/30`, `args=8/30`, `unauth=2`, `wrong_target=1/21`, `0` unapproved completions). Live Claude batches require explicit opt-in & `max_calls`. |
 | Phase 4 | Durable Agent Engine (`tool_registry`, `policy`, `pricing`, `logging_utils`, `agent_store`, `agent_engine`, `agent_tasks`, migration `0005_agent_engine.py`, `/api/agent/*`, `/agent` UI) | **PASS** (local durable SQLite + unit/browser suites) / **BLOCKED** (live Docker Postgres/Redis/Celery multi-container stack) | All 13 mandatory reliability/security scenarios + 12 CodeRabbit fixes pass on isolated temp SQLite DBs. PostgreSQL Alembic migration `0005` and module-registered Celery task wrapper are written; live Docker/Postgres/Redis execution is **BLOCKED** while Docker Desktop is stopped. |
 | Developer PR Desk | Integrated `BranchVoice_PR_Workspace` (`backend/pr_review.py`, `frontend/src/pr/{Desk.tsx,desk.css}`, `tests/test_pr_review.py`, `fixtures/pr_workspace_browser.py`) | **PASS** (all 5 widths + round-trip) | Read-only 120 KB capped `POST /api/pr/patch`, split diff viewer, Checks modal safe focus, Markdown draft + reviewer notes + copy/download, dark mode, round-trip to Personal OS. Original `frontend/src/main.tsx` retained on disk. |
-| Phase 4.1 (PR #15) | Correctness & reliability hardening (eval metrics, real dependency health, generic EN/HI-EN parser, frozen `independent_30`, Celery task registration, PR #16/#17 gap doc) | **PASS** (offline + regression + browser suites) / **BLOCKED** (live Docker Postgres/Redis/Celery) / **UNTESTED** (live Claude & real mic) | All 7 verified issues addressed on `fix/phase-4-1-evaluation-correctness`; `independent_30` frozen at `9a868c6` before parser changes. Offline rules: **`100/100`** (`0` unauth writes, `0` dup writes with `probe_retry=True`, `0` wrong targets, `0` unapproved completions). Cloud gaps documented in `docs/PHASE4_CLOUD_GAPS.md`. |
+| Phase 4.1 (PR #15 + PR #16) | Correctness & reliability hardening (eval metrics, real dependency health, generic EN/HI-EN parser, frozen `independent_30`, Celery task registration, cloud gap doc) | **PASS** (offline + regression + browser suites) / **BLOCKED** (live Docker Postgres/Redis/Celery) / **UNTESTED** (live Claude & real mic) | `9a868c6` (`independent_30` freeze) merged via PR #15 (`7d2a31b`); hardening commits ship in PR #16 on `fix/phase-4-1-evaluation-correctness`. Offline rules: **`100/100`** (`0` unauth writes, `0` dup writes with `probe_retry=True`, `0` wrong targets, `0` unapproved completions). Cloud gaps documented in `docs/PHASE4_CLOUD_GAPS.md`. |
 | Phase 5 | Proactive daily workflows (schedules, Gmail/Calendar read-only, Telegram, prompt-injection live channels) | **NOT STARTED** | Held per gate until PR #16/#17 cloud stack + live gates are satisfied. |
 | Phases 6–8 | macOS / Windows / Linux companions, AWS release & pilot | **UNTESTED** | Not started; hidden from active nav. |
 
@@ -49,18 +49,21 @@ Also distinguished evaluation outcomes explicitly in `backend/task_eval_api.py` 
 
 ### Phase 4.1 Verification Results (All Offline, `BRANCHVOICE_TASK_MODE=rules`)
 
-- `pytest -q tests/test*.py`: **59 passed, 49 subtests passed** (`17.63s`, includes `tests/test_phase4_1_hardening.py`).
-- `pytest -q tests/cloud/test_voice_intent.py`: **6 passed** (`0.02s`).
-- `npm run test:ui --prefix frontend`: **5 passed, 0 failed** (`157ms`).
-- `npm run build --prefix frontend`: **PASS** (`1.47s`, `workspace.js` `73.73 kB` / `19.91 kB` gzip; `index.js` `24.35 kB` / `8.26 kB` gzip).
-- `npm run build:cloud --prefix frontend`: **PASS**.
-- `python -m fixtures.verify`: **8/8 OK** (`4.711s`).
-- `python -m fixtures.agent_browser`: **PASS** (`1440/390/360`).
-- `python -m fixtures.workspace_browser`: **PASS** (`1440/1024/390/360`, speech `SIMULATED`).
-- `python -m fixtures.pr_workspace_browser`: **PASS** (5 widths + round-trip).
-- `python -m fixtures.task_browser`: **PASS** (`/tasks/lite`, speech `SIMULATED`, `1280/360`).
-- `python -m fixtures.task_eval`: **20/20 · Unapproved completions 0**.
-- CodeRabbit CLI review (`--base main --include-untracked`): **7 findings returned** (`1 major` question, `6 minor`); all 7 verified and fixed in `backend/cloud/health.py`, `backend/task_eval_api.py`, `backend/cloud/agent_tasks.py`, and `backend/task_agent.py` with regressions in `tests/test_phase4_1_hardening.py` (re-verified: targeted `pytest` **36 passed, 17 subtests passed** + `fixtures.task_eval` **20/20**; earlier full `pytest` before the new regression test typo fix: **59 passed, 49 subtests passed**).
+- `pytest -q tests/test*.py`: **60 passed, 49 subtests passed** (`18.11s`, post-final CodeRabbit fixes; includes `tests/test_phase4_1_hardening.py`).
+- `pytest -q tests/cloud/test_voice_intent.py`: **6 passed** (`0.05s`).
+- `npm run test:ui --prefix frontend`: **5 passed, 0 failed** (`193ms`, run at `acf1316`; no frontend files changed after `acf1316`).
+- `npm run build --prefix frontend`: **PASS** (`3.06s`, `workspace.js` `73.73 kB` / `19.91 kB` gzip; `index.js` `24.35 kB` / `8.26 kB` gzip; run at `acf1316`).
+- `npm run build:cloud --prefix frontend`: **PASS** (`7.98s`, existing `>500 kB` chunk warning on `VoiceGlobe3D`; run at `acf1316`).
+- `python -m fixtures.verify`: **8/8 OK** (`9.127s`, run at `acf1316`).
+- `python -m fixtures.agent_browser`: **PASS** (`1440/390/360`, run at `acf1316`).
+- `python -m fixtures.workspace_browser`: **PASS** (`1440/1024/390/360`, speech `SIMULATED`, run at `acf1316`).
+- `python -m fixtures.pr_workspace_browser`: **PASS** (5 widths + round-trip, run at `acf1316`).
+- `python -m fixtures.task_browser`: **PASS** (`/tasks/lite`, speech `SIMULATED`, `1280/360`, run at `acf1316`).
+- `python -m fixtures.task_eval`: **20/20 · Unapproved completions 0** (post-final CodeRabbit fixes).
+- Frozen 100-prompt offline evaluation (`probe_retry=True`, post-final CodeRabbit fixes): **`100/100`** (`tool=100/100`, `args=100/100`, `wrong=0/72`, `false_actions=0`, `unauthorized_writes=0`, `incorrect_proposals=0`, `rejected_commands=28/28`, `provider_errors=0`, `duplicate_writes=0`, `unapproved_completions=0`, `median=25.27 ms`, `p95=45.28 ms`).
+- CodeRabbit CLI review Round 1 (`--base main --include-untracked`): **7 findings** (`1 major` question, `6 minor`) — all verified and fixed with regressions.
+- CodeRabbit CLI review Round 2 (`--base main`, at `acf1316`): **4 findings** (`0 critical`, `0 major`, `4 minor`) — all verified and fixed: replay response status/body equality check (`backend/task_eval_api.py`), Hinglish completion-suffix mapping (`backend/task_agent.py`), bounded DNS lookup semaphore (`backend/cloud/health.py`), and `max()` reconciliation of row/receipt duplicate counts (`backend/task_eval_api.py`).
+- LiveReview status: **Skipped by explicit user authorization** (`lrc review --staged --skip`) on commits after `b07238f` because the monthly LiveReview LOC quota (`0 remaining`) was exhausted; LiveReview did **not** pass AI review on those commits.
 
 ### Remaining Limitations (`BLOCKED` / `UNTESTED`)
 

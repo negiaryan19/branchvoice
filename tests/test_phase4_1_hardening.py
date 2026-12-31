@@ -7,12 +7,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from backend import storage, task_agent, task_eval_api
 from backend.cloud import agent_tasks
+from backend.cloud import health as cloud_health
 from backend.cloud.health import _tcp_probe, probe_cloud_dependencies
 from backend.eval_cases import all_cases
 from backend.main import app
@@ -50,7 +52,16 @@ class Phase41HardeningTests(unittest.TestCase):
         ]
         self.assertEqual(
             task_eval_api._count_duplicate_writes(before, after_with_dup, receipts_with_dup, "created"),
-            2,
+            1,
+        )
+        # Reconcile row/receipt evidence without double-counting, while still catching one-sided excess.
+        self.assertEqual(
+            task_eval_api._count_duplicate_writes(before, after_with_dup, receipts_with_dup[:1], "created"),
+            1,
+        )
+        self.assertEqual(
+            task_eval_api._count_duplicate_writes(before, after_with_dup[:2], receipts_with_dup, "created"),
+            1,
         )
         summary = task_eval_api.summarize_results([
             {
@@ -236,7 +247,7 @@ class Phase41HardeningTests(unittest.TestCase):
         self.assertFalse(r_create_prov["incorrect_proposal"])
         self.assertEqual(r_create_prov["outcome_class"], "provider_error")
 
-        # 4. Faulty replay adding a row + receipt on create counts each duplicate once (2, not 3).
+        # 4. Faulty replay adding a row + receipt on create counts as 1 duplicate operation (not 2 or 3).
         orig_post = TestClient.post
         calls = {"n": 0}
 
@@ -255,7 +266,7 @@ class Phase41HardeningTests(unittest.TestCase):
             r_dup = task_eval_api._run_one_isolated(
                 create_case, create_case["command"], "text", "rules", probe_retry=True
             )
-        self.assertEqual(r_dup["duplicate_writes"], 2)
+        self.assertEqual(r_dup["duplicate_writes"], 1)
         self.assertFalse(r_dup["passed"])
 
         # 5. Faulty replay mutating an existing task in-place on list (counts unchanged) is detected.
@@ -283,3 +294,45 @@ class Phase41HardeningTests(unittest.TestCase):
             task_agent.rules("Add task Buy milk then bread"),
             ("create_task", {"title": "Buy milk then bread"}),
         )
+
+        # 7. Completion-suffix Hinglish query maps to completed; plain "Tasks" stays "all".
+        self.assertEqual(
+            task_agent.rules("Tasks complete ho gaye"),
+            ("list_tasks", {"status": "completed"}),
+        )
+        self.assertEqual(
+            task_agent.rules("Tasks"),
+            ("list_tasks", {"status": "all"}),
+        )
+
+        # 8. Replay returning HTTP 500 with unchanged DB snapshot fails the eval case.
+        calls["n"] = 0
+
+        def fail_replay_post(self_client, url, *args, **kwargs):
+            if url == "/api/tasks/command":
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    return SimpleNamespace(
+                        status_code=500,
+                        headers={"content-type": "application/json"},
+                        json=lambda: {"detail": "boom"},
+                    )
+            return orig_post(self_client, url, *args, **kwargs)
+
+        with patch.object(TestClient, "post", fail_replay_post):
+            r_fail_replay = task_eval_api._run_one_isolated(
+                create_case, create_case["command"], "text", "rules", probe_retry=True
+            )
+        self.assertFalse(r_fail_replay["passed"])
+        self.assertIn("replay response mismatch", " ".join(r_fail_replay["errors"]))
+
+        # 9. Outstanding DNS lookup semaphore caps retained threads when exhausted.
+        saturated = threading.BoundedSemaphore(1)
+        self.assertTrue(saturated.acquire(blocking=False))
+        with patch.object(cloud_health, "_DNS_SEMAPHORE", saturated), \
+                patch.object(socket, "getaddrinfo") as mock_dns:
+            cfg, ok, reason = _tcp_probe("postgresql://u:p@saturated.invalid:5432/db", 5432, timeout=0.1)
+        mock_dns.assert_not_called()
+        self.assertTrue(cfg)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "unreachable:TimeoutError")
