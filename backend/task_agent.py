@@ -185,12 +185,12 @@ def rules(text):
     match = re.fullmatch(
         r"(?:(?:show|list|display|pull up)(?: me)? )?(?:(?:my|mere|saare|sab|pura|poora|saari) )?"
         r"(?:(all|open|pending|completed|done|finished|baaki|bacha) )?(?:task\s+list|tasks?|list|kaam)"
-        r"(?: (?:dikhao|dikha do|batao|list karo|ho gaye(?: hain)?|complete ho gaye(?: hain)?))?",
+        r"(?: (?:dikhao|dikha do|batao|list karo|(ho gaye(?: hain)?|complete ho gaye(?: hain)?)))?",
         stripped_no_polite,
         re.I,
     )
     if match:
-        status = (match[1] or "all").lower()
+        status = (match[1] or ("completed" if match[2] else "all")).lower()
         mapped = (
             "all"
             if status == "all"

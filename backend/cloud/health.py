@@ -16,8 +16,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 
+_MAX_OUTSTANDING_DNS = 4
+_DNS_SEMAPHORE = threading.BoundedSemaphore(_MAX_OUTSTANDING_DNS)
+
+
 def _resolve_with_deadline(host: str, port: int, deadline: float) -> list[tuple[Any, ...]] | None:
-    """Run DNS resolution inside a daemon thread so slow resolvers cannot block past deadline."""
+    """Run DNS resolution inside a bounded pool of daemon threads."""
+    if not _DNS_SEMAPHORE.acquire(blocking=False):
+        return None
     result: dict[str, Any] = {}
 
     def _lookup() -> None:
@@ -25,9 +31,15 @@ def _resolve_with_deadline(host: str, port: int, deadline: float) -> list[tuple[
             result["infos"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError as exc:
             result["error"] = exc
+        finally:
+            _DNS_SEMAPHORE.release()
 
     thread = threading.Thread(target=_lookup, daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except Exception:
+        _DNS_SEMAPHORE.release()
+        raise
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return None

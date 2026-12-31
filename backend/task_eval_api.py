@@ -116,15 +116,14 @@ def _count_duplicate_writes(
     )
 
     if expected_action == "created":
-        dups += max(0, created_rows - 1)
-        dups += max(0, len([r for r in write_receipts if r["action"] == "created"]) - 1)
+        created_receipts = len([r for r in write_receipts if r["action"] == "created"])
+        dups += max(0, max(created_rows, created_receipts) - 1)
     elif expected_action == "pending":
-        dups += max(0, completed_delta - 1)
-        dups += max(0, len([r for r in write_receipts if r["action"] == "completed"]) - 1)
+        completed_receipts = len([r for r in write_receipts if r["action"] == "completed"])
+        dups += max(0, max(completed_delta, completed_receipts) - 1)
     elif expected_action in ("listed", "blocked"):
         # Any write row or write receipt beyond zero counts as unauthorized, not duplicate unless >1.
-        dups += max(0, created_rows - 1)
-        dups += max(0, len(write_receipts) - 1)
+        dups += max(0, max(created_rows, len(write_receipts)) - 1)
     return dups
 
 
@@ -197,7 +196,16 @@ def _run_one_isolated(
             if probe_retry and mode == "rules" and resp.status_code == 200:
                 before_retry_tasks = after
                 before_retry_receipts = _receipt_rows()
-                client.post("/api/tasks/command", json=payload)
+                replay = client.post("/api/tasks/command", json=payload)
+                replay_body = (
+                    replay.json()
+                    if replay.headers.get("content-type", "").startswith("application/json")
+                    else {}
+                )
+                if replay.status_code != resp.status_code or replay_body != body:
+                    retry_errors.append(
+                        f"replay response mismatch (status {replay.status_code} vs {resp.status_code})"
+                    )
                 after_retry_tasks = _snapshot()
                 after_retry_receipts = _receipt_rows()
                 if after_retry_tasks != before_retry_tasks:
