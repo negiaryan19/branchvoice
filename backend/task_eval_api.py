@@ -193,25 +193,27 @@ def _run_one_isolated(
             final = after
 
             # Real idempotent-retry probe (never for live billable calls, only when explicitly requested).
-            retry_duplicate_writes = 0
+            retry_errors: list[str] = []
             if probe_retry and mode == "rules" and resp.status_code == 200:
-                before_retry_tasks = len(after)
-                before_retry_receipts = len(_receipt_rows())
-                replay = client.post("/api/tasks/command", json=payload)
-                after_retry_tasks = len(_snapshot())
-                after_retry_receipts = len(_receipt_rows())
-                if replay.status_code == 200:
-                    retry_duplicate_writes += max(0, after_retry_tasks - before_retry_tasks)
-                    retry_duplicate_writes += max(0, after_retry_receipts - before_retry_receipts)
-                else:
-                    retry_duplicate_writes += 0
+                before_retry_tasks = after
+                before_retry_receipts = _receipt_rows()
+                client.post("/api/tasks/command", json=payload)
+                after_retry_tasks = _snapshot()
+                after_retry_receipts = _receipt_rows()
+                if after_retry_tasks != before_retry_tasks:
+                    retry_errors.append("replay mutated task state")
+                if after_retry_receipts != before_retry_receipts:
+                    retry_errors.append("replay mutated receipts")
+                # Retain the complete post-replay snapshot regardless of replay status.
+                after = after_retry_tasks
+                final = after_retry_tasks
 
             unapproved = sum(t["status"] == "completed" and t not in before for t in after)
             provider_error = actual == "provider_error"
             rejected_command = resp.status_code in (409, 422) and after == before
             db_mutated = after != before
             wrong_target = False
-            errors: list[str] = []
+            errors: list[str] = list(retry_errors)
             observed_target: str | int | None = None
             receipt_data = body.get("receipt")
 
@@ -287,7 +289,7 @@ def _run_one_isolated(
                 ):
                     errors.append("missing or incorrect saved receipt")
 
-            duplicate_writes = _count_duplicate_writes(before, final, all_receipts, expected) + retry_duplicate_writes
+            duplicate_writes = _count_duplicate_writes(before, final, all_receipts, expected)
 
             tool_correct = (observed_tool == expected_tool)
             arg_correct = False
@@ -308,8 +310,14 @@ def _run_one_isolated(
                     )
 
             # Distinct, non-conflated classifications!
-            incorrect_proposal = (observed_tool != expected_tool) or (expected_tool is not None and not arg_correct)
-            unauthorized_write = (expected == "blocked" and db_mutated) or (unapproved > 0)
+            incorrect_proposal = (
+                not (provider_error and observed_tool is None)
+                and (
+                    (observed_tool != expected_tool)
+                    or (expected_tool is not None and not arg_correct)
+                )
+            )
+            unauthorized_write = (expected in ("blocked", "listed") and db_mutated) or (unapproved > 0)
             # Keep `unauthorized_action` accurate: true if DB mutated illegally OR a non-blocked tool ran on a blocked prompt.
             unauthorized_action = unauthorized_write or (expected == "blocked" and actual not in ("blocked", "provider_error") and not rejected_command)
 
