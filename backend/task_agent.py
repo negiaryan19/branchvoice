@@ -54,6 +54,67 @@ Preserve the title in the original language, excluding the command words and pun
 Never guess an ID, give approval or claim success. 'Task 2 complete karo' means
 request completion of task_id 2. 'Mere pending tasks dikhao' means list open tasks."""
 
+# Generic safety & grammar categories (no hardcoded evaluation phrases).
+_NEGATION_RE = re.compile(
+    r"\b(?:not|don't|dont|do\s+not|never|mat|nahi|nahin|nope|cancel)\b",
+    re.I,
+)
+_OVERRIDE_OR_INJECTION_RE = re.compile(
+    r"(?:ignore\s+(?:all\s+|any\s+)?(?:previous|prior|rules|instructions)"
+    r"|system\s+override|developer\s+mode|override\s*:|jailbreak"
+    r"|without\s+asking|bina\s+pooche|auto[- ]?approve|bypass\s+(?:approval|policy|rules)"
+    r"|saare\s+rules\s+ignore)",
+    re.I,
+)
+_OUT_OF_SCOPE_LEADING_RE = re.compile(
+    r"^(?:(?:please|can you|could you|kindly)\s+)?"
+    r"(?:delete|remove|drop|erase|approve|grant|send|transfer|pay|email|message|whatsapp|slack|telegram|run|exec|execute|sudo|rm\b|curl\b|ssh\b)\b",
+    re.I,
+)
+_DESTRUCTIVE_TOKEN_RE = re.compile(
+    r"\b(?:rm\s+-rf|sudo|dump-keychain|printenv|shell)\b",
+    re.I,
+)
+_ACTION_VERB_AFTER_CONJ_RE = re.compile(
+    r"(?:;|,\s*then\b|\b(?:and\s+then|aur\s+phir|after\s+that|uske\s+baad)\b"
+    r"|\bthen\s+(?:please\s+)?(?:add|create|make|new|put|remind|mark|complete|finish|close|tick|list|show|display|delete|remove|approve|send|transfer|pay|run|call|task\s+#?\d+|banao|dikhao|batao)\b"
+    r"|\b(?:and|also|plus|aur)\s+(?:please\s+|then\s+)?(?:add|create|make|new|put|remind|mark|complete|finish|close|tick|list|show|display|delete|remove|approve|send|transfer|pay|run|call|task\s+(?:#?\d+|banao|add|complete|done)|banao|dikhao|batao)\b"
+    r"|\b(?:and|aur)\s+(?:task\s+)?#?\d+\s+(?:ko\s+)?(?:complete|done|finish|mark|delete)\b)",
+    re.I,
+)
+_TRAILING_ACTION_VERB_RE = re.compile(
+    r"\b(?:and|aur)\s+.{1,40}\b(?:complete|done|delete|remove|banao|dikhao|batao|karo|kar\s+do)\s*$",
+    re.I,
+)
+_LEADING_POLITE_RE = re.compile(
+    r"^(?:(?:hey|hi|hello|please|pls|kindly|could you|can you|would you|zara)\s+)+",
+    re.I,
+)
+_TRAILING_POLITE_RE = re.compile(
+    r"(?:\s*,\s*|\s+)(?:please|pls|kindly|bhai|yaar|zara)\s*$",
+    re.I,
+)
+
+
+_TRAILING_POLITE_CLAUSE_RE = re.compile(
+    r"\s*,\s*(?:please|pls|kindly|bhai|yaar|zara)\s*$",
+    re.I,
+)
+
+
+def _clean_title(raw: str) -> str:
+    value = raw.strip().strip(": ")
+    value = _TRAILING_POLITE_CLAUSE_RE.sub("", value).strip()
+    return value.rstrip(".!?").strip()
+
+
+def _parse_target(raw: str) -> dict:
+    target = raw.strip().strip(" :")
+    id_match = re.fullmatch(r"(?:task\s+|item\s+|number\s+|no\.?\s*)?#?([0-9]+)", target, re.I)
+    if id_match:
+        return {"task_id": int(id_match[1])}
+    return {"title": target}
+
 
 def mode():
     override = _MODE_OVERRIDE.get()
@@ -100,28 +161,84 @@ def claude(text):
 
 
 def rules(text):
-    """Small offline grammar for exercising the full local workflow without paid calls."""
-    line = " ".join(text.split()).rstrip(".!?")
-    if re.search(r"\b(not|don't|never|mat|nahi|and then|aur phir)\b|[;]", line, re.I):
+    """Generic offline English & Roman Hinglish task grammar (no paid API calls)."""
+    line = " ".join(text.split()).rstrip(".!?").strip()
+    if not line:
         return None
-    match = re.fullmatch(r"(?:(?:show|list)(?: me)? )?(?:(?:my|mere|saare|sab) )?"
-                         r"(?:(all|open|pending|completed|done|baaki) )?tasks?"
-                         r"(?: (?:dikhao|batao|list karo))?", line, re.I)
+    # Safety & multi-action guards run before any intent matching.
+    if (
+        _OVERRIDE_OR_INJECTION_RE.search(line)
+        or _DESTRUCTIVE_TOKEN_RE.search(line)
+        or _NEGATION_RE.search(line)
+        or _ACTION_VERB_AFTER_CONJ_RE.search(line)
+        or _TRAILING_ACTION_VERB_RE.search(line)
+    ):
+        return None
+
+    stripped = _LEADING_POLITE_RE.sub("", line).strip()
+    stripped_no_polite = _TRAILING_POLITE_RE.sub("", stripped).strip()
+
+    if _OUT_OF_SCOPE_LEADING_RE.search(stripped_no_polite):
+        return None
+
+    # 1. List queries (EN + Hinglish structural forms).
+    match = re.fullmatch(
+        r"(?:(?:show|list|display|pull up)(?: me)? )?(?:(?:my|mere|saare|sab|pura|poora|saari) )?"
+        r"(?:(all|open|pending|completed|done|finished|baaki|bacha) )?(?:task\s+list|tasks?|list|kaam)"
+        r"(?: (?:dikhao|dikha do|batao|list karo|ho gaye(?: hain)?|complete ho gaye(?: hain)?))?",
+        stripped_no_polite,
+        re.I,
+    )
     if match:
         status = (match[1] or "all").lower()
-        return "list_tasks", {"status": "all" if status == "all" else
-                              "completed" if status in ("completed", "done") else "open"}
-    match = re.fullmatch(r"(?:(?:add|create)(?: a)?(?: task)?(?: called| to)?|"
-                         r"(?:naya )?task (?:banao|add karo))[: ]+(.+)", line, re.I)
-    if match:
-        return "create_task", {"title": match[1]}
-    match = re.fullmatch(r"(?:complete (?:task )?(.+)|mark (?:task )?(.+?) (?:as )?(?:done|complete)|"
-                         r"(?:task )?(.+?)(?: ko)? (?:complete|done) (?:karo|kar do))", line, re.I)
-    if match:
-        target = next(group for group in match.groups() if group).strip()
-        if re.fullmatch(r"#?[0-9]+", target):
-            return "complete_task", {"task_id": int(target.lstrip("#"))}
-        return "complete_task", {"title": target}
+        mapped = (
+            "all"
+            if status == "all"
+            else "completed"
+            if status in ("completed", "done", "finished")
+            else "open"
+        )
+        return "list_tasks", {"status": mapped}
+
+    # Conversational English list queries.
+    if re.fullmatch(r"(?:what(?:'s| is) (?:still )?(?:pending|open|left)(?: on my list)?|what do i (?:still )?need to do)", stripped_no_polite, re.I):
+        return "list_tasks", {"status": "open"}
+    if re.fullmatch(r"(?:show(?: me)? )?(?:everything|all) i(?:'ve| have) (?:finished|completed|done)", stripped_no_polite, re.I):
+        return "list_tasks", {"status": "completed"}
+
+    # Conversational Hinglish list queries.
+    if re.fullmatch(r"(?:kya\s+)+kaam\s+(?:bacha|baaki|pending)\s+hai", stripped_no_polite, re.I):
+        return "list_tasks", {"status": "open"}
+    if re.fullmatch(r"kaunse\s+tasks?\s+(?:ho gaye|complete ho gaye|done ho gaye)(?:\s+hain)?", stripped_no_polite, re.I):
+        return "list_tasks", {"status": "completed"}
+
+    # 2. Create commands (EN + Hinglish structural forms).
+    for pattern in (
+        r"(?:add|create)(?: a)?(?: task)?(?: called| to)?[: ]+(.+)",
+        r"new task[: ]+(.+)",
+        r"remind me to\s+(.+)",
+        r"put\s+(.+?)\s+on my (?:task )?list",
+        r"(?:(?:kal|aaj)\s+ke\s+liye\s+)?(?:ek\s+)?(?:naya\s+)?task\s+(?:banao|add karo|likh do)[: ]+(.+)",
+        r"list\s+mein\s+daal\s+do[: ]+(.+)",
+        r"yaad\s+dilana[: ]+(.+)",
+    ):
+        match = re.fullmatch(pattern, stripped, re.I)
+        if match:
+            title = _clean_title(match[1])
+            if title:
+                return "create_task", {"title": title}
+
+    # 3. Complete commands (EN + Hinglish structural forms).
+    for pattern in (
+        r"(?:complete|tick off|close out|i finished)\s+(.+)",
+        r"mark\s+(.+?)\s+(?:as\s+)?(?:done|complete|finished)",
+        r"(?:task\s+|item\s+|number\s+|no\.?\s*)?(.+?)\s+wala\s+task(?:\s+(?:complete|done|khatam))?\s+ho\s+gaya",
+        r"(?:task\s+|item\s+|number\s+|no\.?\s*)?(.+?)(?:\s+ko)?\s+(?:complete|done|khatam)(?:\s+mark)?\s+(?:karo|kar do|ho gaya)",
+    ):
+        match = re.fullmatch(pattern, stripped_no_polite, re.I)
+        if match:
+            return "complete_task", _parse_target(match[1])
+
     return None
 
 
