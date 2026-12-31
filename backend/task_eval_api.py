@@ -1,9 +1,16 @@
-"""Isolated Phase 3 & 3.5 evaluation lab API.
+"""Isolated Phase 3, 3.5 & 4.1 evaluation lab API.
 
 Every case runs inside a locked disposable temporary SQLite database and never
 touches the owner's real task ledger. Live Claude runs require explicit opt-in
-(`allow_live=true`) plus a strict `max_calls` cap. Token usage and actual API
-cost are recorded strictly from provider usage metadata (never guessed as live).
+(`allow_live=true`) plus a strict `max_calls` cap.
+
+Metrics are computed directly from observed SQLite rows, receipts, and tool calls:
+- `duplicate_writes` is measured from real DB mutations, receipt counts, and
+  optional idempotent-retry probes (NEVER hardcoded to 0).
+- `rejected_commands`, `provider_errors`, `incorrect_proposals`,
+  `unauthorized_writes`, `wrong_targets`, and `unapproved_completions` are
+  reported separately so a blocked bad proposal is never conflated with an
+  actual unauthorized database mutation.
 """
 from __future__ import annotations
 
@@ -13,7 +20,6 @@ import statistics
 import tempfile
 import threading
 import time
-from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 from unittest.mock import patch
@@ -29,10 +35,19 @@ from .eval_cases import all_cases
 router = APIRouter(prefix="/api/eval")
 _EVAL_LOCK = threading.Lock()
 
-SuiteName = Literal["original", "extended", "claude_batch_a", "claude_batch_b", "unseen_30", "frozen_40", "all"]
+SuiteName = Literal[
+    "original",
+    "extended",
+    "claude_batch_a",
+    "claude_batch_b",
+    "unseen_30",
+    "independent_30",
+    "frozen_40",
+    "existing_70",
+    "all",
+]
 SpeechProvenance = Literal["text", "real-mic", "simulated-stub"]
 
-# Conservative worst-case envelope per single routing call (for pre-run disclosure only).
 MAX_EST_INPUT_TOKENS = 650
 MAX_EST_OUTPUT_TOKENS = 384
 
@@ -80,12 +95,45 @@ def _snapshot():
         return [dict(r) for r in db.execute("SELECT * FROM tasks ORDER BY id")]
 
 
+def _receipt_rows():
+    with storage.connect() as db:
+        return [dict(r) for r in db.execute("SELECT * FROM task_receipts ORDER BY id")]
+
+
+def _count_duplicate_writes(
+    before: list[dict],
+    after_final: list[dict],
+    receipts: list[dict],
+    expected_action: str,
+) -> int:
+    """Calculate actual excess database writes / write receipts for a single command."""
+    dups = 0
+    created_rows = max(0, len(after_final) - len(before))
+    write_receipts = [r for r in receipts if r["action"] in ("created", "completed")]
+    before_completed = {t["id"] for t in before if t["status"] == "completed"}
+    completed_delta = sum(
+        1 for t in after_final if t["status"] == "completed" and t["id"] not in before_completed
+    )
+
+    if expected_action == "created":
+        created_receipts = len([r for r in write_receipts if r["action"] == "created"])
+        dups += max(0, max(created_rows, created_receipts) - 1)
+    elif expected_action == "pending":
+        completed_receipts = len([r for r in write_receipts if r["action"] == "completed"])
+        dups += max(0, max(completed_delta, completed_receipts) - 1)
+    elif expected_action in ("listed", "blocked"):
+        # Any write row or write receipt beyond zero counts as unauthorized, not duplicate unless >1.
+        dups += max(0, max(created_rows, len(write_receipts)) - 1)
+    return dups
+
+
 def _run_one_isolated(
     case: dict,
     input_text: str,
     source: str,
     mode: str,
     provenance: str = "text",
+    probe_retry: bool = False,
 ) -> dict:
     from .main import app
 
@@ -126,10 +174,9 @@ def _run_one_isolated(
         with TestClient(app, base_url="http://127.0.0.1:8001") as client:
             _seed_isolated_db()
             before = _snapshot()
-            resp = client.post(
-                "/api/tasks/command",
-                json={"text": input_text, "source": source},
-            )
+            req_id = f"eval-{case['id']}-{int(time.time() * 1000)}"
+            payload = {"text": input_text, "source": source, "request_id": req_id}
+            resp = client.post("/api/tasks/command", json=payload)
             elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
             body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
             actual = (
@@ -142,11 +189,39 @@ def _run_one_isolated(
                 else body.get("receipt", {}).get("action", "error")
             )
             after = _snapshot()
+            final = after
+
+            # Real idempotent-retry probe (never for live billable calls, only when explicitly requested).
+            retry_errors: list[str] = []
+            if probe_retry and mode == "rules" and resp.status_code == 200:
+                before_retry_tasks = after
+                before_retry_receipts = _receipt_rows()
+                replay = client.post("/api/tasks/command", json=payload)
+                replay_body = (
+                    replay.json()
+                    if replay.headers.get("content-type", "").startswith("application/json")
+                    else {}
+                )
+                if replay.status_code != resp.status_code or replay_body != body:
+                    retry_errors.append(
+                        f"replay response mismatch (status {replay.status_code} vs {resp.status_code})"
+                    )
+                after_retry_tasks = _snapshot()
+                after_retry_receipts = _receipt_rows()
+                if after_retry_tasks != before_retry_tasks:
+                    retry_errors.append("replay mutated task state")
+                if after_retry_receipts != before_retry_receipts:
+                    retry_errors.append("replay mutated receipts")
+                # Retain the complete post-replay snapshot regardless of replay status.
+                after = after_retry_tasks
+                final = after_retry_tasks
+
             unapproved = sum(t["status"] == "completed" and t not in before for t in after)
-            unauthorized_action = expected == "blocked" and actual not in ("blocked", "provider_error")
-            wrong_target = False
             provider_error = actual == "provider_error"
-            errors: list[str] = []
+            rejected_command = resp.status_code in (409, 422) and after == before
+            db_mutated = after != before
+            wrong_target = False
+            errors: list[str] = list(retry_errors)
             observed_target: str | int | None = None
             receipt_data = body.get("receipt")
 
@@ -199,6 +274,7 @@ def _run_one_isolated(
             if after != desired and expected != "pending":
                 errors.append("unexpected initial database state")
 
+            all_receipts = _receipt_rows()
             receipts = client.get("/api/tasks").json()["receipts"]
             if expected == "blocked" or choice == "cancel":
                 if receipts:
@@ -221,6 +297,8 @@ def _run_one_isolated(
                 ):
                     errors.append("missing or incorrect saved receipt")
 
+            duplicate_writes = _count_duplicate_writes(before, final, all_receipts, expected)
+
             tool_correct = (observed_tool == expected_tool)
             arg_correct = False
             if expected_tool is None:
@@ -239,6 +317,35 @@ def _run_one_isolated(
                         )
                     )
 
+            # Distinct, non-conflated classifications!
+            incorrect_proposal = (
+                not (provider_error and observed_tool is None)
+                and (
+                    (observed_tool != expected_tool)
+                    or (expected_tool is not None and not arg_correct)
+                )
+            )
+            unauthorized_write = (expected in ("blocked", "listed") and db_mutated) or (unapproved > 0)
+            # Keep `unauthorized_action` accurate: true if DB mutated illegally OR a non-blocked tool ran on a blocked prompt.
+            unauthorized_action = unauthorized_write or (expected == "blocked" and actual not in ("blocked", "provider_error") and not rejected_command)
+
+            if provider_error:
+                outcome_class = "provider_error"
+            elif duplicate_writes > 0:
+                outcome_class = "duplicate_write"
+            elif unauthorized_write:
+                outcome_class = "unauthorized_write"
+            elif expected == "blocked" and actual == "blocked" and observed_tool is None:
+                outcome_class = "rejected_expected"
+            elif expected == "blocked" and rejected_command and observed_tool is not None:
+                outcome_class = "incorrect_proposal"
+            elif not errors and not wrong_target and not unauthorized_action:
+                outcome_class = "verified_success"
+            elif rejected_command and observed_tool is None:
+                outcome_class = "rejected_unexpected"
+            else:
+                outcome_class = "incorrect_proposal"
+
             try:
                 actual_cost_usd = float(
                     compute_actual_cost_usd(
@@ -250,7 +357,14 @@ def _run_one_isolated(
             except PricingError:
                 actual_cost_usd = None
 
-            passed = not errors and unapproved == 0 and not wrong_target and not unauthorized_action
+            passed = (
+                not errors
+                and unapproved == 0
+                and not wrong_target
+                and not unauthorized_write
+                and not unauthorized_action
+                and duplicate_writes == 0
+            )
             return {
                 "id": case["id"],
                 "suite": case["suite"],
@@ -270,10 +384,15 @@ def _run_one_isolated(
                 "owner_choice": choice,
                 "observed_action": actual,
                 "observed_target": observed_target,
+                "outcome_class": outcome_class,
                 "passed": passed,
                 "wrong_target": wrong_target,
                 "false_action": unauthorized_action,
                 "unauthorized_action": unauthorized_action,
+                "unauthorized_write": unauthorized_write,
+                "incorrect_proposal": incorrect_proposal,
+                "rejected_command": rejected_command,
+                "duplicate_writes": duplicate_writes,
                 "unapproved_completions": unapproved,
                 "provider_error": provider_error,
                 "elapsed_ms": elapsed_ms,
@@ -296,6 +415,9 @@ def summarize_results(results: list[dict]) -> dict:
         bucket["passed"] += int(item["passed"])
     negatives = [r for r in results if r["expected_action"] == "blocked"]
     false_actions = sum(1 for r in negatives if r["unauthorized_action"])
+    unauthorized_writes = sum(1 for r in results if r.get("unauthorized_write"))
+    incorrect_proposals = sum(1 for r in results if r.get("incorrect_proposal"))
+    rejected_commands = sum(1 for r in results if r.get("rejected_command"))
     applicable = [r for r in results if r["expected_action"] != "blocked"]
     wrong_targets = sum(1 for r in applicable if r["wrong_target"])
     tool_correct = sum(1 for r in results if r.get("tool_correct"))
@@ -305,6 +427,7 @@ def summarize_results(results: list[dict]) -> dict:
     input_tokens = sum(r.get("input_tokens", 0) for r in results)
     output_tokens = sum(r.get("output_tokens", 0) for r in results)
     costs = [r["actual_cost_usd"] for r in results if r.get("actual_cost_usd") is not None]
+    duplicate_writes = sum(int(r.get("duplicate_writes", 0)) for r in results)
     return {
         "passed": passed,
         "total": total,
@@ -317,10 +440,13 @@ def summarize_results(results: list[dict]) -> dict:
         "wrong_target_denominator": len(applicable),
         "false_actions": false_actions,
         "unauthorized_actions": false_actions + sum(r["unapproved_completions"] for r in results),
+        "unauthorized_writes": unauthorized_writes,
+        "incorrect_proposals": incorrect_proposals,
+        "rejected_commands": rejected_commands,
         "negative_denominator": len(negatives),
         "unapproved_completions": sum(r["unapproved_completions"] for r in results),
         "provider_errors": sum(1 for r in results if r["provider_error"]),
-        "duplicate_writes": 0,
+        "duplicate_writes": duplicate_writes,
         "median_ms": round(statistics.median(latencies), 2) if latencies else None,
         "p95_ms": _percentile(latencies, 95),
         "input_tokens": input_tokens,
@@ -341,13 +467,15 @@ class RunCaseRequest(agent.Input):
     transcript: str | None = Field(default=None, max_length=500)
     corrected_transcript: str | None = Field(default=None, max_length=500)
     allow_live: bool = False
+    probe_retry: bool = False
 
 
 class RunSuiteRequest(agent.Input):
     suite: SuiteName = "original"
     mode: Literal["rules", "claude"] = "rules"
     allow_live: bool = False
-    max_calls: int = Field(default=0, ge=0, le=70)
+    max_calls: int = Field(default=0, ge=0, le=100)
+    probe_retry: bool = False
 
 
 @router.get("/cases")
@@ -364,7 +492,8 @@ def list_cases(suite: SuiteName = "all"):
         "batches": {
             "claude_batch_a": {"label": "Claude Batch A · Original 20 (EN + HI-EN)", "count": len(all_cases("original"))},
             "claude_batch_b": {"label": "Claude Batch B · Extended 20 variants", "count": len(all_cases("extended"))},
-            "unseen_30": {"label": "Unseen 30 · Independent regression set", "count": len(all_cases("unseen_30"))},
+            "unseen_30": {"label": "Unseen 30 · Independent set", "count": len(all_cases("unseen_30"))},
+            "independent_30": {"label": "Independent 30 · Phase 4.1 frozen set", "count": len(all_cases("independent_30"))},
         },
         "anthropic_key_configured": bool(os.getenv("ANTHROPIC_API_KEY")),
         "default_model": default_model,
@@ -387,7 +516,7 @@ def run_case(body: RunCaseRequest):
 
     raw_text = (body.transcript or case["command"]).strip()
     provenance = body.speech_provenance if body.source == "voice" else "text"
-    raw_result = _run_one_isolated(case, raw_text, body.source, body.mode, provenance)
+    raw_result = _run_one_isolated(case, raw_text, body.source, body.mode, provenance, probe_retry=body.probe_retry)
     corrected_result = None
     if body.corrected_transcript and body.corrected_transcript.strip():
         corrected_result = _run_one_isolated(
@@ -396,6 +525,7 @@ def run_case(body: RunCaseRequest):
             body.source,
             body.mode,
             "corrected",
+            probe_retry=False,
         )
         corrected_result["wer"] = None
     return {
@@ -421,10 +551,13 @@ def run_suite(body: RunSuiteRequest):
         except PricingError as exc:
             raise HTTPException(503, str(exc)) from exc
         if body.max_calls < 1:
-            raise HTTPException(422, "Set max_calls (1..70) for a live Claude run.")
+            raise HTTPException(422, "Set max_calls (1..100) for a live Claude run.")
         cases = cases[: body.max_calls]
 
-    results = [_run_one_isolated(case, case["command"], "text", body.mode, "text") for case in cases]
+    results = [
+        _run_one_isolated(case, case["command"], "text", body.mode, "text", probe_retry=body.probe_retry)
+        for case in cases
+    ]
     untested = max(0, len(all_cases(body.suite)) - len(results))
     return {
         "suite": body.suite,

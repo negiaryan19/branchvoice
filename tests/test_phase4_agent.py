@@ -351,10 +351,11 @@ class Phase35And4Tests(unittest.TestCase):
     def test_phase35_eval_batches_unseen30_and_claude_usage_accounting(self):
         with TestClient(app, base_url="http://127.0.0.1:8001") as client:
             meta = client.get("/api/eval/cases").json()
-            self.assertEqual(len(meta["cases"]), 70)
+            self.assertEqual(len(meta["cases"]), 100)
             self.assertEqual(meta["batches"]["claude_batch_a"]["count"], 20)
             self.assertEqual(meta["batches"]["claude_batch_b"]["count"], 20)
             self.assertEqual(meta["batches"]["unseen_30"]["count"], 30)
+            self.assertEqual(meta["batches"]["independent_30"]["count"], 30)
 
             res = client.post("/api/eval/run-suite", json={"suite": "claude_batch_a", "mode": "rules"}).json()
             s = res["summary"]

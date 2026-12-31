@@ -174,7 +174,9 @@ class HandoffAndPhase3Tests(unittest.TestCase):
     def test_eval_api_isolated_and_live_gated(self):
         real_before = snapshot()
         cases = self.client.get("/api/eval/cases").json()["cases"]
-        self.assertEqual(len(cases), 70)
+        self.assertEqual(len(cases), 100)
+        existing = self.client.get("/api/eval/cases?suite=existing_70").json()["cases"]
+        self.assertEqual(len(existing), 70)
         frozen = self.client.get("/api/eval/cases?suite=frozen_40").json()["cases"]
         self.assertEqual(len(frozen), 40)
 

@@ -12,7 +12,7 @@ from .states import JobState
 
 logger = logging.getLogger(__name__)
 broker_url = os.environ["REDIS_URL"]
-app = Celery("branchvoice", broker=broker_url)
+app = Celery("branchvoice", broker=broker_url, include=("backend.cloud.agent_tasks",))
 app.conf.update(
     task_acks_late=True,
     task_reject_on_worker_lost=True,
@@ -21,6 +21,11 @@ app.conf.update(
     broker_connection_retry_on_startup=True,
 )
 notifications = Redis.from_url(broker_url, socket_connect_timeout=2, socket_timeout=2)
+
+# Explicitly ensure the Phase 4 agent execution task is registered on the default worker app.
+from .agent_tasks import register_agent_task  # noqa: E402
+
+register_agent_task(app, autoretry_for=(OperationalError,))
 
 
 def advance(job_id, previous, following):

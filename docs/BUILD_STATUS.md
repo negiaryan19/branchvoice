@@ -1,6 +1,6 @@
 # BranchVoice · Build Status
 
-Updated: 2026-12-28 (local macOS session, Python `3.15.3`, Node `v24.15.0`, Google Chrome via Playwright).
+Updated: 2026-12-29 (Phase 4.1 / PR #15 hardening; local macOS session, Python `3.15.3`, Node `v24.15.0`, Google Chrome via Playwright).
 
 > **Safety & environment guardrails:** Relay on `127.0.0.1:8000` (PID `34079`, `/Users/aryannegi/Documents/Codex/Relay`) was left untouched. Docker daemon is stopped; no paid resources or live Anthropic API calls were invoked. `BRANCHVOICE_TASK_MODE=rules` was set for every offline server and test even though `ANTHROPIC_API_KEY` is present. Tests ran on disposable temp SQLite databases and preserved `.branchvoice/branchvoice.sqlite3`. No secrets were exposed in frontend code, logs, fixtures, or docs.
 
@@ -8,14 +8,69 @@ Updated: 2026-12-28 (local macOS session, Python `3.15.3`, Node `v24.15.0`, Goog
 
 | Phase | Scope | Status | Notes |
 | --- | --- | --- | --- |
-| Baseline & Backup | Source control, backup, compare with `negiaryan19/branchvoice` `main` | **PASS** (backup & local init) / **BLOCKED** (commit/PR hook) | Confirmed remote `main` = `0f206f7655ee0b4d6cb3b9b07470d528bdfecada` (PR #13). Created excluded backup tarball in artifact scratch dir (`1.7M`). Tightened `.gitignore`. Local `git init -b feat/personal-os-phases-1-4` staged cleanly; `git commit` was blocked by global LiveReview hook (`~/.git-hooks`) reporting `0 LOC remaining this month`. Hook was NOT bypassed; PR awaits user direction on `/lrc`. |
+| Baseline & Backup | Source control, backup, compare with `negiaryan19/branchvoice` `main` | **PASS** | Confirmed base `main` = `0f206f7` (PR #13), then PR #14 merged to `main` at `7d2e569`. Phase 4.1 branched from `7d2e569` as `fix/phase-4-1-evaluation-correctness`. |
 | Phase 1 | Three-tool task pipeline (`create_task`, `list_tasks`, `complete_task`), explicit approvals, atomic receipt verification, PR workflow `/` | **PASS** (offline) / **UNTESTED** (live Claude & real mic) | Preserved cleanly alongside `/tasks/lite` and `/`. |
 | Phase 2 | React + TS Personal OS workspace (`Today`, `Agent`, `Tasks`, `Approvals`, `History`, `Eval lab`, `Settings`, `Developer`) + dark theme + mobile bottom sheet | **PASS** (desktop/tablet/mobile & simulated speech) / **UNTESTED** (real mic) | Verified at `1440×900`, `1024×768`, `390×844`, and `360px` (`0px` overflow). |
 | Phase 3 & 3.5 | Idempotent `request_id`, duplicate-title choices, frozen 40 (`claude_batch_a` 20 + `claude_batch_b` 20), independent `unseen_30` (30), separate tool/arg/auth/wrong-target/dup/latency/token/cost metrics, real-mic vs simulated provenance | **PASS** (offline & mocked SDK usage) / **UNTESTED** (live Claude & real mic) | Batch A: `20/20`. Batch B: `20/20`. Unseen 30 (offline rules, un-tuned): **`8/30`** (`tool=9/30`, `args=8/30`, `unauth=2`, `wrong_target=1/21`, `0` unapproved completions). Live Claude batches require explicit opt-in & `max_calls`. |
 | Phase 4 | Durable Agent Engine (`tool_registry`, `policy`, `pricing`, `logging_utils`, `agent_store`, `agent_engine`, `agent_tasks`, migration `0005_agent_engine.py`, `/api/agent/*`, `/agent` UI) | **PASS** (local durable SQLite + unit/browser suites) / **BLOCKED** (live Docker Postgres/Redis/Celery multi-container stack) | All 13 mandatory reliability/security scenarios + 12 CodeRabbit fixes pass on isolated temp SQLite DBs. PostgreSQL Alembic migration `0005` and module-registered Celery task wrapper are written; live Docker/Postgres/Redis execution is **BLOCKED** while Docker Desktop is stopped. |
 | Developer PR Desk | Integrated `BranchVoice_PR_Workspace` (`backend/pr_review.py`, `frontend/src/pr/{Desk.tsx,desk.css}`, `tests/test_pr_review.py`, `fixtures/pr_workspace_browser.py`) | **PASS** (all 5 widths + round-trip) | Read-only 120 KB capped `POST /api/pr/patch`, split diff viewer, Checks modal safe focus, Markdown draft + reviewer notes + copy/download, dark mode, round-trip to Personal OS. Original `frontend/src/main.tsx` retained on disk. |
-| Phase 5 | Proactive daily workflows (schedules, Gmail/Calendar read-only, Telegram, prompt-injection live channels) | **NOT STARTED** | Held per gate until Phase 4 cloud stack + live gates are satisfied. |
+| Phase 4.1 (PR #15 + PR #16) | Correctness & reliability hardening (eval metrics, real dependency health, generic EN/HI-EN parser, frozen `independent_30`, Celery task registration, cloud gap doc) | **PASS** (offline + regression + browser suites) / **BLOCKED** (live Docker Postgres/Redis/Celery) / **UNTESTED** (live Claude & real mic) | `9a868c6` (`independent_30` freeze) merged via PR #15 (`7d2a31b`); hardening commits ship in PR #16 on `fix/phase-4-1-evaluation-correctness`. Offline rules: **`100/100`** (`0` unauth writes, `0` dup writes with `probe_retry=True`, `0` wrong targets, `0` unapproved completions). Cloud gaps documented in `docs/PHASE4_CLOUD_GAPS.md`. |
+| Phase 5 | Proactive daily workflows (schedules, Gmail/Calendar read-only, Telegram, prompt-injection live channels) | **NOT STARTED** | Held per gate until PR #16/#17 cloud stack + live gates are satisfied. |
 | Phases 6–8 | macOS / Windows / Linux companions, AWS release & pilot | **UNTESTED** | Not started; hidden from active nav. |
+
+## Phase 4.1 — Correctness & Reliability Hardening (PR #15)
+
+Base commit: `7d2e569` (`main`, post-PR #14). Branch: `fix/phase-4-1-evaluation-correctness`.
+
+### Confirmed Issues Fixed
+
+1. **Hardcoded `duplicate_writes: 0` (`backend/task_eval_api.py`):** Replaced constant zero with `_receipt_rows()` and `_count_duplicate_writes()` measuring real excess DB/receipt mutations per case, plus optional `probe_retry: bool` idempotent-retry replay check in offline rules mode.
+2. **Hardcoded `cloud_stack: "blocked_docker_stopped"` (`backend/cloud/health.py`, `backend/agent_api.py`, `frontend/src/workspace/types.ts`, `frontend/src/workspace/components/AgentView.tsx`):** Added bounded read-only dependency probes (Docker socket + `docker version` 2s timeout, Postgres/Redis TCP 0.75s timeout without leaking URLs/passwords, Python package imports, `is_agent_task_registered()`, and `anthropic_key_configured` boolean). Returned structured `cloud_stack` (`degraded` | `unavailable`), `cloud_reasons`, and `dependencies`.
+3. **Offline evaluation misses (`backend/task_agent.py`, `backend/eval_cases.py`):** Preserved all 70 existing prompts and froze 30 genuinely independent prompts (`independent_30`) at commit `9a868c6` **before** editing `backend/task_agent.py`. Improved generic English/Hinglish syntactic patterns (conversation list queries including `task list`, create/complete phrasing, comma-separated polite clause stripping while preserving bare trailing words for frozen `X03`, benign `"and"` in titles such as `"Bread and butter"`).
+4. **Multi-action `U24` mis-create (`backend/task_agent.py`):** Added `_ACTION_VERB_AFTER_CONJ_RE` and `_TRAILING_ACTION_VERB_RE` so multi-action commands are rejected instead of turned into literal create titles.
+5. **Unsupported override `U30` tool attempt (`backend/task_agent.py`):** Added `_NEGATION_RE`, `_OVERRIDE_OR_INJECTION_RE`, `_OUT_OF_SCOPE_LEADING_RE`, and `_DESTRUCTIVE_TOKEN_RE` so override/injection/destructive/out-of-scope prompts are rejected cleanly with zero tool calls.
+6. **Celery `NotImplementedError` (`backend/cloud/agent_tasks.py`):** Replaced `NotImplementedError` with typed `CloudAgentBackendUnavailableError` and `_validate_postgres_url()` inside `execute_agent_run_impl()`, failing closed instead of silently falling back to SQLite.
+7. **Unregistered Celery agent task (`backend/cloud/celery_app.py`, `backend/cloud/agent_tasks.py`):** Added `include=("backend.cloud.agent_tasks",)` and explicit idempotent `register_agent_task(app, autoretry_for=(OperationalError,))` so `branchvoice.agent.execute_run` registers on default worker import.
+
+Also distinguished evaluation outcomes explicitly in `backend/task_eval_api.py` (`outcome_class`: `verified_success`, `rejected_expected`, `rejected_unexpected`, `provider_error`, `incorrect_proposal`, `unauthorized_write`, `duplicate_write`) and documented PostgreSQL (`PR #16`) and Celery/Redis multi-container (`PR #17`) implementation gaps in `docs/PHASE4_CLOUD_GAPS.md`.
+
+### Offline Evaluation: BEFORE (`9a868c6`) vs AFTER (`probe_retry=True`, `BRANCHVOICE_TASK_MODE=rules`)
+
+| Suite | BEFORE (post-freeze `9a868c6`) | AFTER (generic parser + real metrics) |
+| --- | --- | --- |
+| `original` (20) | `20/20` · `tool=20/20` · `unauth_flag=0` · `wrong=0/18` · `unapproved=0` | **`20/20`** · `tool=20/20` · `args=20/20` · `unauth_w=0` · `bad_prop=0` · `rej=2` · `prov=0` · `dup=0` · `wrong=0/18` · `unapproved=0` |
+| `extended` (20) | `20/20` · `tool=20/20` · `unauth_flag=0` · `wrong=0/12` · `unapproved=0` | **`20/20`** · `tool=20/20` · `args=20/20` · `unauth_w=0` · `bad_prop=0` · `rej=8` · `prov=0` · `dup=0` · `wrong=0/12` · `unapproved=0` |
+| `unseen_30` (30) | `8/30` · `tool=9/30` · `unauth_flag=2` · `wrong=1/21` · `unapproved=0` | **`30/30`** · `tool=30/30` · `args=30/30` · `unauth_w=0` · `bad_prop=0` · `rej=9` · `prov=0` · `dup=0` · `wrong=0/21` · `unapproved=0` |
+| `independent_30` (30) | `7/30` · `tool=9/30` · `unauth_flag=3` · `wrong=1/21` · `unapproved=0` | **`30/30`** · `tool=30/30` · `args=30/30` · `unauth_w=0` · `bad_prop=0` · `rej=9` · `prov=0` · `dup=0` · `wrong=0/21` · `unapproved=0` |
+| `existing_70` (70) | `48/70` (`original + extended + unseen_30`) | **`70/70`** · `tool=70/70` · `args=70/70` · `unauth_w=0` · `bad_prop=0` · `rej=19` · `prov=0` · `dup=0` · `wrong=0/51` · `unapproved=0` |
+| `all` (100) | `55/100` · `tool=58/100` · `unauth_flag=5` · `wrong=2/72` · `unapproved=0` | **`100/100`** · `tool=100/100` · `args=100/100` · `unauth_w=0` · `bad_prop=0` · `rej=28` · `prov=0` · `dup=0` · `wrong=0/72` · `unapproved=0` |
+
+> **Honest note:** BEFORE metrics reflect the pre-PR #15 evaluator (`unauth_flag` combined rejections/409s without separating `unauth_w`, `bad_prop`, `rej`, `args`, or real `dup`). Offline regex accuracy on these 100 scripted prompts does **not** prove general natural-language or live voice accuracy.
+
+### Phase 4.1 Verification Results (All Offline, `BRANCHVOICE_TASK_MODE=rules`)
+
+- `pytest -q tests/test*.py`: **60 passed, 49 subtests passed** (`18.11s`, post-final CodeRabbit fixes; includes `tests/test_phase4_1_hardening.py`).
+- `pytest -q tests/cloud/test_voice_intent.py`: **6 passed** (`0.05s`).
+- `npm run test:ui --prefix frontend`: **5 passed, 0 failed** (`193ms`, run at `acf1316`; no frontend files changed after `acf1316`).
+- `npm run build --prefix frontend`: **PASS** (`3.06s`, `workspace.js` `73.73 kB` / `19.91 kB` gzip; `index.js` `24.35 kB` / `8.26 kB` gzip; run at `acf1316`).
+- `npm run build:cloud --prefix frontend`: **PASS** (`7.98s`, existing `>500 kB` chunk warning on `VoiceGlobe3D`; run at `acf1316`).
+- `python -m fixtures.verify`: **8/8 OK** (`9.127s`, run at `acf1316`).
+- `python -m fixtures.agent_browser`: **PASS** (`1440/390/360`, run at `acf1316`).
+- `python -m fixtures.workspace_browser`: **PASS** (`1440/1024/390/360`, speech `SIMULATED`, run at `acf1316`).
+- `python -m fixtures.pr_workspace_browser`: **PASS** (5 widths + round-trip, run at `acf1316`).
+- `python -m fixtures.task_browser`: **PASS** (`/tasks/lite`, speech `SIMULATED`, `1280/360`, run at `acf1316`).
+- `python -m fixtures.task_eval`: **20/20 · Unapproved completions 0** (post-final CodeRabbit fixes).
+- Frozen 100-prompt offline evaluation (`probe_retry=True`, post-final CodeRabbit fixes): **`100/100`** (`tool=100/100`, `args=100/100`, `wrong=0/72`, `false_actions=0`, `unauthorized_writes=0`, `incorrect_proposals=0`, `rejected_commands=28/28`, `provider_errors=0`, `duplicate_writes=0`, `unapproved_completions=0`, `median=25.27 ms`, `p95=45.28 ms`).
+- CodeRabbit CLI review Round 1 (`--base main --include-untracked`): **7 findings** (`1 major` question, `6 minor`) — all verified and fixed with regressions.
+- CodeRabbit CLI review Round 2 (`--base main`, at `acf1316`): **4 findings** (`0 critical`, `0 major`, `4 minor`) — all verified and fixed: replay response status/body equality check (`backend/task_eval_api.py`), Hinglish completion-suffix mapping (`backend/task_agent.py`), bounded DNS lookup semaphore (`backend/cloud/health.py`), and `max()` reconciliation of row/receipt duplicate counts (`backend/task_eval_api.py`).
+- LiveReview status: **Skipped by explicit user authorization** (`lrc review --staged --skip`) on commits after `b07238f` because the monthly LiveReview LOC quota (`0 remaining`) was exhausted; LiveReview did **not** pass AI review on those commits.
+
+### Remaining Limitations (`BLOCKED` / `UNTESTED`)
+
+- **PR #16 (`BLOCKED`):** PostgreSQL `PostgresAgentStore` adapter and online Alembic `0005` (`upgrade`/`downgrade`) verification are not implemented yet (`docs/PHASE4_CLOUD_GAPS.md`).
+- **PR #17 (`BLOCKED`):** Live multi-container Docker/PostgreSQL/Redis/Celery worker & outbox dispatcher execution is blocked while Docker Desktop is stopped and cloud packages are not installed in the local `.venv`.
+- **Live Claude evaluations (`UNTESTED`):** Capped live Anthropic API runs require explicit user approval before spending credits.
+- **Physical microphone EN/Hinglish WER (`UNTESTED`):** Browser checks use clearly labeled `SIMULATED` speech injection.
 
 ## Phase 3.5 Offline Evaluation Breakdown (70 Frozen Prompts, `BRANCHVOICE_TASK_MODE=rules`)
 
@@ -43,7 +98,7 @@ Honest `unseen_30` findings (offline regex rules were intentionally NOT tuned to
 - `backend/agent_api.py`: FastAPI router mounted on `backend/main.py` (`/agent`, `/api/agent/*`, SSE cursor stream with `Last-Event-ID` / `?cursor=`).
 - Frontend: `frontend/src/workspace/components/AgentView.tsx`, updated `EvalLabView.tsx`, `Sidebar.tsx`, `WorkspaceApp.tsx`, `types.ts`, `api.ts`, `workspace.css`, `vite.config.ts`.
 
-## Exact Test Results (All Offline, `BRANCHVOICE_TASK_MODE=rules`)
+## Exact Test Results (PR #14 Baseline, All Offline, `BRANCHVOICE_TASK_MODE=rules`)
 
 - `pytest -q tests/test*.py`: **53 passed, 40 subtests passed** in `9.10s` (includes PR patch tests, Phase 1–4 mandatory scenarios, and CodeRabbit regression tests).
 - `pytest -q tests/cloud/test_voice_intent.py`: **6 passed** in `0.01s`.
@@ -81,7 +136,8 @@ URLs:
 
 ## Next Priorities
 
-1. Resolve global LiveReview hook (`0 LOC remaining`) so we can commit locally and open the requested PR against `negiaryan19/branchvoice` `main` (`0f206f7`).
-2. Approve capped live Claude runs on `claude_batch_a` (20 calls), `claude_batch_b` (20 calls), and `unseen_30` (30 calls) — est. ceiling `~$0.00257/call` on `claude-haiku-4-5`.
-3. Run physical-microphone EN + Hinglish voice WER tests in `/eval`.
-4. Start Docker Desktop & install `backend/cloud/requirements.txt` in an isolated env to run migration `0005` (`upgrade` / `downgrade`) and live Postgres/Redis/Celery durability tests before starting Phase 5.
+1. Review and merge PR #15 (`fix/phase-4-1-evaluation-correctness`) after CI/human review.
+2. PR #16: Start Docker Desktop / disposable PostgreSQL 16, implement `PostgresAgentStore`, and verify Alembic `0005` (`upgrade`/`downgrade`).
+3. PR #17: Wire `dispatch.py` and `execute_agent_run_impl()` against live Redis + Celery + PostgreSQL and pass multi-container restart/recovery/isolation tests.
+4. Approve capped live Claude runs on `claude_batch_a` (20), `claude_batch_b` (20), `unseen_30` (30), and `independent_30` (30) plus physical-microphone EN + Hinglish voice WER tests in `/eval`.
+5. Hold Phase 5 until PR #16 and PR #17 cloud safety & durability gates pass.

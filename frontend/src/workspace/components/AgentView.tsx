@@ -330,7 +330,8 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
             <span>{status ? `${status.backend} · ${status.tools.length} allowlisted tools` : 'Connecting…'}</span>
           </span>
           <span className="bv-small">
-            Cloud Postgres stack: blocked (Docker stopped) · Schema ready: {status?.postgres_migration ?? '0005'}
+            Cloud stack: {status?.cloud_stack ?? 'checking'} · Schema: {status?.postgres_migration ?? '0005'}
+            {status?.cloud_reasons?.length ? ` (${status.cloud_reasons.slice(0, 2).join(', ')})` : ''}
           </span>
         </div>
 
