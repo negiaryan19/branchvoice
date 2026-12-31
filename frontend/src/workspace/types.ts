@@ -197,6 +197,7 @@ export interface AgentStatusResponse {
   backend: string
   postgres_migration: string
   cloud_stack: string
+  cloud_reasons?: string[]
   anthropic_key_configured: boolean
   tools: AgentToolSpec[]
 }

@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import storage
 from .cloud.agent_engine import AgentEngine
 from .cloud.agent_store import AgentStore, AgentStoreError
+from .cloud.health import probe_cloud_dependencies
 
 router = APIRouter()
 SESSION_COOKIE = "bv_owner_session"
@@ -107,11 +108,14 @@ def agent_page():
 @router.get("/api/agent/status")
 def agent_status():
     engine = get_default_engine()
+    deps = probe_cloud_dependencies()
     return {
         "backend": "local-durable-sqlite",
         "postgres_migration": "0005_agent_engine",
-        "cloud_stack": "blocked_docker_stopped",
-        "anthropic_key_configured": bool(os.getenv("ANTHROPIC_API_KEY")),
+        "cloud_stack": deps["status"],
+        "cloud_reasons": deps["reasons"],
+        "dependencies": deps,
+        "anthropic_key_configured": deps["anthropic_key_configured"],
         "tools": engine.registry.list_public(),
     }
 
