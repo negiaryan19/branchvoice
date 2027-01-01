@@ -2,20 +2,13 @@
 
 PR #15 hardens evaluation correctness, dependency health checks, generic English/Hinglish parsing, and Celery task registration **without** claiming live PostgreSQL/Celery cloud execution is finished.
 
-## PR #16 — PostgreSQL `AgentStore` Adapter & Migration `0005` Online Verification
+## Milestone A — PostgreSQL `AgentStore` Adapter & Migration `0006` (Implemented in Phase 4.2 · Milestone A)
 
-Current gap:
-- `backend/cloud/agent_store.py` currently implements durable SQLite persistence (`local-durable-sqlite`).
-- `migrations/versions/0005_agent_engine.py` defines the matching PostgreSQL schema and immutability trigger, but has **not** been executed online against a live PostgreSQL 16 instance.
-- `backend/cloud/agent_tasks.py` fails closed with `CloudAgentBackendUnavailableError` even when `DATABASE_URL` points to PostgreSQL.
+Status: **Implemented and verified against disposable PostgreSQL 17.12 (`13/13` integration tests passing; Alembic `0001 -> 0006 -> 0005 -> 0006` also verified on Docker PG 16).**
+- `backend/cloud/postgres_agent_store.py` (`PostgresAgentStore`), `backend/cloud/agent_states.py`, `migrations/versions/0006_durable_agent_store.py`, and `tests/cloud/test_postgres_agent_store.py` now provide full durable PostgreSQL persistence, composite tenant FKs, full approval snapshot immutability trigger, stale-worker `lease_token` fencing, and optimistic `state_version` locking.
+- `backend/cloud/agent_tasks.py` intentionally still fails closed with `CloudAgentBackendUnavailableError` until Milestone B wires real Celery worker execution.
 
-Scope for PR #16:
-1. Implement `PostgresAgentStore` (SQLAlchemy Core / `psycopg` v3) matching `AgentStore` contracts using `SELECT ... FOR UPDATE`, `jsonb`, `numeric(14,6)` micro-USD accounting, and Postgres sequence cursors.
-2. Run `alembic upgrade head` (`0001 -> 0005`) and `alembic downgrade 0004` / `upgrade head` against disposable PostgreSQL 16.
-3. Prove two-owner isolation, concurrent budget reservations, immutable approval trigger enforcement, restart recovery, and rollback on Postgres.
-4. Keep local SQLite mode (`backend/agent_api.py`) independent and functional.
-
-## PR #17 — Multi-Container Celery + Redis + Dispatcher Integration
+## Milestone B — Multi-Container Celery + Redis + Dispatcher Integration (Next Milestone)
 
 Current gap:
 - `backend/cloud/celery_app.py` now explicitly includes and registers `branchvoice.agent.execute_run` on worker startup via `register_agent_task()`.

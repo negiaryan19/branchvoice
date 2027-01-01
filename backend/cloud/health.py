@@ -150,9 +150,9 @@ def probe_cloud_dependencies() -> dict[str, Any]:
         reasons.append("celery_agent_task_not_registered")
 
     if not reasons:
-        # Even when all sockets respond, Postgres AgentStore + live integration remain PR #16/#17 work.
+        # Milestone B Celery/Redis worker execution remains pending even when sockets respond.
         status = "degraded"
-        reasons.append("postgres_agent_store_pending_pr16")
+        reasons.append("celery_agent_execution_pending_milestone_b")
     elif any((docker["available"], pg_ok, rd_ok)):
         status = "degraded"
     else:

@@ -10,9 +10,9 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from fastapi import APIRouter, Cookie, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Cookie, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -26,18 +26,49 @@ SESSION_COOKIE = "bv_owner_session"
 WORKSPACE_DIST = storage.ROOT / "frontend" / "dist" / "workspace.html"
 LEGACY_UI = Path(__file__).with_name("task_ui.html")
 
-_CACHE_KEY: Path | None = None
-_STORE: AgentStore | None = None
+_CACHE_KEY: str | None = None
+_STORE: Any = None
 _ENGINE: AgentEngine | None = None
 
 
-def get_default_store() -> AgentStore:
+def _is_postgres_url(value: str) -> bool:
+    lowered = value.strip().casefold()
+    return lowered.startswith("postgresql://") or lowered.startswith("postgresql+psycopg://")
+
+
+def _backend_label(store: Any) -> str:
+    return getattr(store, "backend_name", "local-durable-sqlite")
+
+
+def get_default_store():
     global _CACHE_KEY, _STORE, _ENGINE
+    db_url = os.getenv("DATABASE_URL", "").strip()
+    if _is_postgres_url(db_url):
+        cache_key = f"pg:{db_url}"
+        if _STORE is None or _CACHE_KEY != cache_key:
+            from .cloud.postgres_agent_store import PostgresAgentStore
+
+            # Construct replacement locally so a failed switch preserves the existing cache.
+            new_store = PostgresAgentStore(db_url)
+            new_engine = AgentEngine(new_store)
+            old_store = _STORE
+            _CACHE_KEY = cache_key
+            _STORE = new_store
+            _ENGINE = new_engine
+            if old_store is not None and hasattr(old_store, "dispose"):
+                old_store.dispose()
+        return _STORE
     db_path = storage.current_data() / "agent.sqlite3"
-    if _STORE is None or _CACHE_KEY != db_path:
-        _CACHE_KEY = db_path
-        _STORE = AgentStore(db_path)
-        _ENGINE = AgentEngine(_STORE)
+    cache_key = f"sqlite:{db_path}"
+    if _STORE is None or _CACHE_KEY != cache_key:
+        new_store = AgentStore(db_path)
+        new_engine = AgentEngine(new_store)
+        old_store = _STORE
+        _CACHE_KEY = cache_key
+        _STORE = new_store
+        _ENGINE = new_engine
+        if old_store is not None and hasattr(old_store, "dispose"):
+            old_store.dispose()
     return _STORE
 
 
@@ -82,11 +113,23 @@ class CreateRunRequest(StrictBody):
     budget_cap_usd: float = Field(default=0.05, ge=0.0, le=5.0)
     max_steps: int = Field(default=5, ge=1, le=12)
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    conversation_id: str | None = Field(default=None, min_length=8, max_length=64)
 
 
 class AgentApprovalDecision(StrictBody):
     token: str = Field(min_length=20, max_length=128)
     decision: Literal["APPROVED", "REJECTED"]
+    idempotency_key: str | None = Field(default=None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+
+
+class CreateConversationRequest(StrictBody):
+    title: str = Field(min_length=1, max_length=160)
+
+
+class AppendMessageRequest(StrictBody):
+    role: Literal["user", "assistant", "system", "tool"]
+    content: str = Field(min_length=1, max_length=4000)
+    run_id: str | None = Field(default=None, min_length=8, max_length=64)
 
 
 class ReconcileRequest(StrictBody):
@@ -110,8 +153,8 @@ def agent_status():
     engine = get_default_engine()
     deps = probe_cloud_dependencies()
     return {
-        "backend": "local-durable-sqlite",
-        "postgres_migration": "0005_agent_engine",
+        "backend": _backend_label(engine.store),
+        "postgres_migration": "0006_durable_agent_store",
         "cloud_stack": deps["status"],
         "cloud_reasons": deps["reasons"],
         "dependencies": deps,
@@ -129,7 +172,12 @@ def ensure_local_session(
     store = get_default_store()
     existing = store.authenticate_session(_extract_token(authorization, bv_owner_session))
     if existing:
-        return {"owner_id": existing["owner_id"], "username": existing["username"], "backend": "local-durable-sqlite"}
+        return {"owner_id": existing["owner_id"], "username": existing["username"], "backend": _backend_label(store)}
+    if (
+        _backend_label(store) == "postgres-durable"
+        and os.getenv("BRANCHVOICE_ALLOW_OPEN_OWNER_REGISTRATION", "").lower() != "true"
+    ):
+        raise HTTPException(403, "Anonymous local-owner session bootstrap is disabled in PostgreSQL mode.")
     owner_id, raw_token = store.ensure_owner("local-owner")
     response.set_cookie(
         SESSION_COOKIE,
@@ -140,14 +188,82 @@ def ensure_local_session(
         path="/",
         max_age=86400 * 7,
     )
-    return {"owner_id": owner_id, "username": "local-owner", "backend": "local-durable-sqlite"}
+    return {"owner_id": owner_id, "username": "local-owner", "backend": _backend_label(store)}
 
 
 @router.post("/api/agent/owners")
 def register_owner(body: CreateOwnerRequest):
-    """Create an isolated owner principal (used for multi-user isolation tests & local profiles)."""
+    """Create an isolated owner principal. Disabled on PostgreSQL unless explicitly enabled."""
+    store = get_default_store()
+    if _backend_label(store) == "postgres-durable" and os.getenv("BRANCHVOICE_ALLOW_OPEN_OWNER_REGISTRATION", "").lower() != "true":
+        raise HTTPException(403, "Open owner registration is disabled in PostgreSQL mode.")
     try:
-        return get_default_store().create_owner(body.username)
+        return store.create_owner(body.username)
+    except AgentStoreError as exc:
+        raise _map_error(exc) from exc
+
+
+@router.get("/api/agent/conversations")
+def list_conversations(
+    authorization: str | None = Header(default=None),
+    bv_owner_session: str | None = Cookie(default=None),
+):
+    owner = _require_owner(authorization, bv_owner_session)
+    store = get_default_store()
+    if not hasattr(store, "list_conversations"):
+        raise HTTPException(501, "Conversation persistence requires PostgreSQL AgentStore.")
+    return {"conversations": store.list_conversations(owner["owner_id"])}
+
+
+@router.post("/api/agent/conversations")
+def create_conversation(
+    body: CreateConversationRequest,
+    authorization: str | None = Header(default=None),
+    bv_owner_session: str | None = Cookie(default=None),
+):
+    owner = _require_owner(authorization, bv_owner_session)
+    store = get_default_store()
+    if not hasattr(store, "create_conversation"):
+        raise HTTPException(501, "Conversation persistence requires PostgreSQL AgentStore.")
+    try:
+        return {"conversation": store.create_conversation(owner["owner_id"], body.title)}
+    except AgentStoreError as exc:
+        raise _map_error(exc) from exc
+
+
+@router.get("/api/agent/conversations/{conversation_id}/messages")
+def list_conversation_messages(
+    conversation_id: str,
+    after_id: int = Query(default=0, ge=0),
+    limit: int = Query(default=200, ge=1, le=500),
+    authorization: str | None = Header(default=None),
+    bv_owner_session: str | None = Cookie(default=None),
+):
+    owner = _require_owner(authorization, bv_owner_session)
+    store = get_default_store()
+    if not hasattr(store, "list_messages"):
+        raise HTTPException(501, "Conversation persistence requires PostgreSQL AgentStore.")
+    try:
+        messages = store.list_messages(owner["owner_id"], conversation_id, after_id=after_id, limit=limit)
+        next_cursor = messages[-1]["id"] if len(messages) == limit else None
+        return {"messages": messages, "next_cursor": next_cursor}
+    except AgentStoreError as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/api/agent/conversations/{conversation_id}/messages")
+def append_conversation_message(
+    conversation_id: str,
+    body: AppendMessageRequest,
+    authorization: str | None = Header(default=None),
+    bv_owner_session: str | None = Cookie(default=None),
+):
+    owner = _require_owner(authorization, bv_owner_session)
+    store = get_default_store()
+    if not hasattr(store, "append_message"):
+        raise HTTPException(501, "Conversation persistence requires PostgreSQL AgentStore.")
+    try:
+        return {"message": store.append_message(owner["owner_id"], conversation_id, body.role, body.content, run_id=body.run_id)}
     except AgentStoreError as exc:
         raise _map_error(exc) from exc
 
@@ -197,6 +313,7 @@ def create_run(
             budget_cap_usd=body.budget_cap_usd,
             max_steps=body.max_steps,
             idempotency_key=body.idempotency_key,
+            conversation_id=body.conversation_id,
         )
     except AgentStoreError as exc:
         raise _map_error(exc) from exc
@@ -224,7 +341,9 @@ def decide_approval(
 ):
     owner = _require_owner(authorization, bv_owner_session)
     try:
-        return get_default_engine().decide_approval(owner["owner_id"], run_id, body.token, body.decision)
+        return get_default_engine().decide_approval(
+            owner["owner_id"], run_id, body.token, body.decision, idempotency_key=body.idempotency_key
+        )
     except AgentStoreError as exc:
         raise _map_error(exc) from exc
 

@@ -19,6 +19,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from .agent_states import TERMINAL_RUN_STATES, validate_run_transition
+from .policy import POLICY_VERSION, compute_approval_binding
+
 MICROS = 1_000_000
 DEFAULT_LEASE_SECONDS = 30
 APPROVAL_TTL_SECONDS = 300
@@ -252,6 +255,27 @@ class AgentStore:
                 updated_at INTEGER NOT NULL
             );
             """)
+            # Lightweight idempotent column upgrades for existing local SQLite databases.
+            run_cols = {r[1] for r in db.execute("PRAGMA table_info(agent_runs)")}
+            for col_sql in (
+                ("state_version", "ALTER TABLE agent_runs ADD COLUMN state_version INTEGER NOT NULL DEFAULT 1"),
+                ("transition_reason", "ALTER TABLE agent_runs ADD COLUMN transition_reason TEXT NOT NULL DEFAULT ''"),
+                ("attempt_count", "ALTER TABLE agent_runs ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0"),
+                ("retry_at", "ALTER TABLE agent_runs ADD COLUMN retry_at INTEGER"),
+                ("lease_token", "ALTER TABLE agent_runs ADD COLUMN lease_token TEXT"),
+                ("conversation_id", "ALTER TABLE agent_runs ADD COLUMN conversation_id TEXT"),
+            ):
+                if col_sql[0] not in run_cols:
+                    db.execute(col_sql[1])
+            appr_cols = {r[1] for r in db.execute("PRAGMA table_info(agent_approvals)")}
+            for col_sql in (
+                ("policy_version", "ALTER TABLE agent_approvals ADD COLUMN policy_version TEXT NOT NULL DEFAULT 'policy-v1'"),
+                ("resource_version", "ALTER TABLE agent_approvals ADD COLUMN resource_version TEXT"),
+                ("decision_reason", "ALTER TABLE agent_approvals ADD COLUMN decision_reason TEXT NOT NULL DEFAULT ''"),
+                ("idempotency_key", "ALTER TABLE agent_approvals ADD COLUMN idempotency_key TEXT"),
+            ):
+                if col_sql[0] not in appr_cols:
+                    db.execute(col_sql[1])
 
     # ---------- Owner Auth & Session Isolation ----------
     def ensure_owner(self, username: str) -> tuple[str, str]:
@@ -348,7 +372,7 @@ class AgentStore:
                 )
                 db.execute(
                     """UPDATE agent_runs
-                       SET status='FAILED', pause_requested=0, lease_owner=NULL, lease_expires_at=NULL,
+                       SET status='FAILED', pause_requested=0, lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL,
                            error='Pending approval was revoked on server restart. Start a new run to approve again.',
                            updated_at=?
                        WHERE id=? AND status IN ('AWAITING_APPROVAL','PAUSED')""",
@@ -370,7 +394,7 @@ class AgentStore:
                     (now, intent["step_id"]),
                 )
                 db.execute(
-                    "UPDATE agent_runs SET status='RECONCILING', lease_owner=NULL, lease_expires_at=NULL, error='External write outcome unknown after restart. Reconcile before retrying.', updated_at=? WHERE id=?",
+                    "UPDATE agent_runs SET status='RECONCILING', lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL, error='External write outcome unknown after restart. Reconcile before retrying.', updated_at=? WHERE id=?",
                     (now, intent["run_id"]),
                 )
                 self._append_event(db, intent["run_id"], intent["owner_id"], "RECONCILING", {
@@ -381,7 +405,7 @@ class AgentStore:
 
             runs = db.execute(
                 """UPDATE agent_runs
-                   SET status='INTERRUPTED', lease_owner=NULL, lease_expires_at=NULL,
+                   SET status='INTERRUPTED', lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL,
                        error='Process restarted before execution finished. Review and recover safely.',
                        updated_at=?
                    WHERE status IN ('RUNNING','PLANNING')""",
@@ -404,7 +428,7 @@ class AgentStore:
             reclaimed: list[str] = []
             for row in stale:
                 db.execute(
-                    """UPDATE agent_runs SET status='INTERRUPTED', lease_owner=NULL, lease_expires_at=NULL,
+                    """UPDATE agent_runs SET status='INTERRUPTED', lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL,
                        error='Worker lease expired. Use Recover to resume from last checkpoint.', updated_at=?
                        WHERE id=?""",
                     (cutoff, row["id"]),
@@ -805,3 +829,708 @@ class AgentStore:
                 for b in ledger
             ],
         }
+
+    # ---------- Engine Orchestration Seam (SQLite parity with PostgresAgentStore) ----------
+    def _assert_lease(self, run: sqlite3.Row, lease_token: str | None) -> None:
+        if lease_token is None:
+            return
+        if run["lease_token"] != lease_token:
+            raise AgentStoreError("Stale worker lease rejected.", 409)
+        if run["lease_expires_at"] is None or int(run["lease_expires_at"]) <= int(time.time()):
+            raise AgentStoreError("Worker lease has expired.", 409)
+
+    def lookup_task_version(self, owner_id: str, task_id: int) -> int | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT version FROM agent_tasks WHERE owner_id=? AND id=?",
+                (owner_id, task_id),
+            ).fetchone()
+        return int(row["version"]) if row else None
+
+    def claim_run_lease(
+        self,
+        owner_id: str,
+        run_id: str,
+        worker_id: str,
+        lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        with self.tx() as db:
+            run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not run:
+                raise AgentStoreError("Run not found.", 404)
+            if run["status"] in TERMINAL_RUN_STATES or run["status"] == "RECONCILING":
+                return {"skip": True}
+            if run["cancel_requested"]:
+                validate_run_transition(run["status"], "CANCELLED")
+                db.execute(
+                    """UPDATE agent_runs SET status='CANCELLED', state_version=state_version+1,
+                       transition_reason='cancel_requested', lease_owner=NULL, lease_token=NULL,
+                       lease_expires_at=NULL, updated_at=? WHERE id=? AND owner_id=?""",
+                    (now, run_id, owner_id),
+                )
+                self._append_event(db, run_id, owner_id, "CANCELLED", {})
+                return {"skip": True}
+            if run["pause_requested"] and run["status"] == "PAUSED":
+                return {"skip": True}
+            if run["lease_owner"] and run["lease_expires_at"] and int(run["lease_expires_at"]) > now:
+                raise AgentStoreError("Another active worker currently holds this run's execution lease.", 409)
+            validate_run_transition(run["status"], "PLANNING")
+            token = secrets.token_urlsafe(24)
+            db.execute(
+                """UPDATE agent_runs SET status='PLANNING', state_version=state_version+1,
+                   transition_reason='lease_claimed', attempt_count=attempt_count+1,
+                   lease_owner=?, lease_token=?, lease_expires_at=?, updated_at=?
+                   WHERE id=? AND owner_id=?""",
+                (worker_id, token, now + lease_seconds, now, run_id, owner_id),
+            )
+            steps = [dict(s) for s in db.execute(
+                "SELECT * FROM agent_steps WHERE owner_id=? AND run_id=? ORDER BY step_index ASC",
+                (owner_id, run_id),
+            ).fetchall()]
+            updated = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            return {"skip": False, "run": self._format_run(updated), "steps": steps, "lease_token": token}
+
+    def save_planned_steps(
+        self,
+        owner_id: str,
+        run_id: str,
+        planned_rows: list[dict[str, Any]],
+        *,
+        lease_token: str | None = None,
+    ) -> None:
+        now = int(time.time())
+        with self.tx() as db:
+            run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not run:
+                raise AgentStoreError("Run not found.", 404)
+            self._assert_lease(run, lease_token)
+            validate_run_transition(run["status"], "RUNNING")
+            for row in planned_rows:
+                db.execute(
+                    """INSERT INTO agent_steps(
+                        id, run_id, owner_id, step_index, tool_name, args_json, risk_level,
+                        policy, policy_reason, status, approval_binding, untrusted_source,
+                        created_at, updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        row["id"], run_id, owner_id, row["step_index"], row["tool_name"],
+                        row["args_json"], row["risk_level"], row["policy"], row["policy_reason"],
+                        row["status"], row["approval_binding"], int(bool(row["untrusted_source"])),
+                        now, now,
+                    ),
+                )
+                self._append_event(db, run_id, owner_id, "STEP_PLANNED", {
+                    "step_index": row["step_index"],
+                    "tool_name": row["tool_name"],
+                    "policy": row["policy"],
+                    "reason": row["policy_reason"],
+                    "untrusted_source": bool(row["untrusted_source"]),
+                })
+            db.execute(
+                """UPDATE agent_runs SET status='RUNNING', state_version=state_version+1,
+                   transition_reason='plan_saved', updated_at=? WHERE id=? AND owner_id=?""",
+                (now, run_id, owner_id),
+            )
+
+    def mark_run_running(self, owner_id: str, run_id: str, *, lease_token: str | None = None) -> None:
+        now = int(time.time())
+        with self.tx() as db:
+            run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not run:
+                raise AgentStoreError("Run not found.", 404)
+            self._assert_lease(run, lease_token)
+            validate_run_transition(run["status"], "RUNNING")
+            db.execute(
+                """UPDATE agent_runs SET status='RUNNING', state_version=state_version+1,
+                   transition_reason='resuming_steps', updated_at=? WHERE id=? AND owner_id=?""",
+                (now, run_id, owner_id),
+            )
+
+    def fail_run(
+        self,
+        owner_id: str,
+        run_id: str,
+        error: str,
+        *,
+        lease_token: str | None = None,
+        classification: str = "PERMANENT",
+        step_id: str | None = None,
+        error_type: str = "AgentError",
+    ) -> None:
+        _ = (classification, step_id, error_type)
+        now = int(time.time())
+        with self.tx() as db:
+            run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not run:
+                return
+            self._assert_lease(run, lease_token)
+            if run["status"] in TERMINAL_RUN_STATES:
+                return
+            db.execute(
+                """UPDATE agent_runs SET status='FAILED', state_version=state_version+1,
+                   transition_reason='failed', error=?, lease_owner=NULL, lease_token=NULL,
+                   lease_expires_at=NULL, updated_at=? WHERE owner_id=? AND id=?""",
+                (error, now, owner_id, run_id),
+            )
+            self._append_event(db, run_id, owner_id, "FAILED", {"error": error})
+
+    def load_run_and_steps(self, owner_id: str, run_id: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        with self.connect() as db:
+            run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not run:
+                return None, []
+            steps = [dict(s) for s in db.execute(
+                "SELECT * FROM agent_steps WHERE owner_id=? AND run_id=? ORDER BY step_index ASC",
+                (owner_id, run_id),
+            ).fetchall()]
+        return self._format_run(run), steps
+
+    def check_step_controls(
+        self,
+        owner_id: str,
+        run_id: str,
+        step_id: str,
+        step_index: int,
+        *,
+        lease_token: str | None = None,
+    ) -> str | None:
+        now = int(time.time())
+        with self.tx() as db:
+            run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not run:
+                raise AgentStoreError("Run not found.", 404)
+            self._assert_lease(run, lease_token)
+            if run["cancel_requested"]:
+                db.execute("UPDATE agent_steps SET status='CANCELLED', updated_at=? WHERE id=?", (now, step_id))
+                db.execute(
+                    """UPDATE agent_runs SET status='CANCELLED', state_version=state_version+1,
+                       lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?""",
+                    (now, run_id),
+                )
+                self._append_event(db, run_id, owner_id, "CANCELLED", {"at_step": step_index})
+                return "CANCELLED"
+            if run["pause_requested"]:
+                db.execute(
+                    """UPDATE agent_runs SET status='PAUSED', state_version=state_version+1,
+                       lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?""",
+                    (now, run_id),
+                )
+                self._append_event(db, run_id, owner_id, "PAUSED", {"next_step": step_index})
+                return "PAUSED"
+        return None
+
+    def get_step_approval_context(self, owner_id: str, step_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        with self.connect() as db:
+            intent = db.execute("SELECT * FROM provider_intents WHERE owner_id=? AND step_id=?", (owner_id, step_id)).fetchone()
+            approval = db.execute("SELECT * FROM agent_approvals WHERE owner_id=? AND step_id=?", (owner_id, step_id)).fetchone()
+        return (dict(intent) if intent else None, dict(approval) if approval else None)
+
+    def mark_intent_unknown_and_reconciling(
+        self,
+        owner_id: str,
+        run_id: str,
+        step_id: str,
+        intent_id: str,
+        idempotency_key: str,
+        detail: str,
+        *,
+        lease_token: str | None = None,
+    ) -> None:
+        now = int(time.time())
+        with self.tx() as db:
+            run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not run:
+                return
+            self._assert_lease(run, lease_token)
+            db.execute("UPDATE provider_intents SET status='UNKNOWN_OUTCOME', detail=?, updated_at=? WHERE id=?", (detail, now, intent_id))
+            db.execute("UPDATE agent_steps SET status='RECONCILING', error='External write outcome unknown.', updated_at=? WHERE id=?", (now, step_id))
+            db.execute(
+                """UPDATE agent_runs SET status='RECONCILING', state_version=state_version+1,
+                   lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL,
+                   error='External write outcome unknown. Reconcile before retrying.', updated_at=? WHERE id=?""",
+                (now, run_id),
+            )
+            self._append_event(db, run_id, owner_id, "RECONCILING", {"intent_id": intent_id, "idempotency_key": idempotency_key})
+
+    def hold_run_awaiting_approval(self, owner_id: str, run_id: str, *, lease_token: str | None = None) -> None:
+        now = int(time.time())
+        with self.tx() as db:
+            run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not run:
+                return
+            self._assert_lease(run, lease_token)
+            db.execute(
+                """UPDATE agent_runs SET status='AWAITING_APPROVAL', state_version=state_version+1,
+                   lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?""",
+                (now, run_id),
+            )
+
+    def execute_allow_step_tx(
+        self,
+        owner_id: str,
+        run_id: str,
+        step: dict[str, Any],
+        args: dict[str, Any],
+        *,
+        lease_token: str | None = None,
+    ) -> None:
+        now = int(time.time())
+        with self.tx() as db:
+            run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not run:
+                raise AgentStoreError("Run not found.", 404)
+            self._assert_lease(run, lease_token)
+            db.execute("UPDATE agent_steps SET status='RUNNING', attempt=attempt+1, updated_at=? WHERE id=?", (now, step["id"]))
+            self._append_event(db, run_id, owner_id, "STEP_STARTED", {
+                "step_index": step["step_index"],
+                "tool_name": step["tool_name"],
+            })
+            done_at = int(time.time())
+            evidence: list[dict[str, Any]] = []
+            if step["tool_name"] == "list_tasks":
+                rows = db.execute(
+                    "SELECT id, title, status, version, created_at FROM agent_tasks WHERE owner_id=? AND (?='all' OR status=?) ORDER BY id",
+                    (owner_id, args.get("status", "all"), args.get("status", "all")),
+                ).fetchall()
+                matches = [dict(r) for r in rows]
+                result_payload: dict[str, Any] = {"filter": args.get("status", "all"), "tasks": matches}
+                evidence.append({"source": "agent_tasks", "count": len(matches), "filter": result_payload["filter"]})
+            elif step["tool_name"] == "create_task":
+                key = db.execute(
+                    "INSERT INTO agent_tasks(owner_id, title, created_at) VALUES(?,?,?)",
+                    (owner_id, args["title"], done_at),
+                ).lastrowid
+                row = db.execute(
+                    "SELECT id, title, status, version, created_at FROM agent_tasks WHERE owner_id=? AND id=?",
+                    (owner_id, key),
+                ).fetchone()
+                created = dict(row)
+                result_payload = created
+                evidence.append({"source": "agent_tasks", "task_id": created["id"], "version": created["version"]})
+            elif step["tool_name"] == "inspect_repo_status":
+                result_payload = {"target": args["target"], "command": "git status --short --branch", "status": "allowlisted"}
+                evidence.append({"source": "sentinel", "target": args["target"]})
+            else:
+                raise AgentStoreError(f"Unsupported allow step tool {step['tool_name']!r}.", 422)
+
+            db.execute(
+                """UPDATE agent_steps SET status='VERIFIED', checkpoint_json=?, evidence_json=?, result_json=?, updated_at=?
+                   WHERE id=?""",
+                (_json_dumps({"verified_at": done_at}), _json_dumps(evidence), _json_dumps(result_payload), done_at, step["id"]),
+            )
+            db.execute(
+                """INSERT INTO agent_receipts(run_id, step_id, owner_id, tool_name, source, verified_json, binding_hash, recorded_at)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (run_id, step["id"], owner_id, step["tool_name"], "agent-engine", _json_dumps(result_payload), step["approval_binding"], done_at),
+            )
+            db.execute("UPDATE agent_runs SET steps_completed=steps_completed+1, updated_at=? WHERE owner_id=? AND id=?", (done_at, owner_id, run_id))
+            self._append_event(db, run_id, owner_id, "STEP_VERIFIED", {
+                "step_index": step["step_index"],
+                "tool_name": step["tool_name"],
+                "evidence": evidence,
+            })
+
+    def open_approval_tx(
+        self,
+        owner_id: str,
+        run_id: str,
+        step: dict[str, Any],
+        args: dict[str, Any],
+        *,
+        lease_token: str | None = None,
+    ) -> bool:
+        now = int(time.time())
+        target_task_id: int | None = None
+        target_title: str | None = None
+        target_version: int | None = None
+        resource_version: str | None = None
+        target_label = step["tool_name"]
+        before: dict[str, Any] = {}
+        after: dict[str, Any] = {}
+
+        if step["tool_name"] == "complete_task":
+            open_tasks = self.list_tasks(owner_id, "open")
+            if args.get("task_id") is not None:
+                matches = [t for t in open_tasks if t["id"] == args["task_id"]]
+            else:
+                matches = [t for t in open_tasks if t["title"].casefold() == str(args.get("title", "")).casefold()]
+            if len(matches) != 1:
+                reason = (
+                    "Multiple open tasks match that title. Specify an exact task ID."
+                    if len(matches) > 1
+                    else "No unique open task found for completion."
+                )
+                with self.tx() as db:
+                    run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+                    if not run:
+                        raise AgentStoreError("Run not found.", 404)
+                    self._assert_lease(run, lease_token)
+                    if run["status"] in TERMINAL_RUN_STATES:
+                        return False
+                    db.execute("UPDATE agent_steps SET status='FAILED', error=?, updated_at=? WHERE id=?", (reason, now, step["id"]))
+                    db.execute(
+                        """UPDATE agent_runs SET status='FAILED', state_version=state_version+1,
+                           transition_reason='approval_target_invalid', error=?, lease_owner=NULL,
+                           lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE owner_id=? AND id=?""",
+                        (reason, now, owner_id, run_id),
+                    )
+                    self._append_event(db, run_id, owner_id, "FAILED", {"error": reason})
+                return False
+            t = matches[0]
+            target_task_id, target_title, target_version = t["id"], t["title"], t["version"]
+            resource_version = f"v{t['version']}"
+            target_label = f"Complete #{t['id']} · {t['title']}"
+            before = {"id": t["id"], "title": t["title"], "status": "open", "version": t["version"]}
+            after = {"id": t["id"], "title": t["title"], "status": "completed", "version": t["version"] + 1}
+        elif step["tool_name"] == "notify_external_webhook":
+            target_label = f"Send update to {args['destination']}"
+            before = {"destination": args["destination"], "dispatched": False}
+            after = {"destination": args["destination"], "summary": args["summary"], "idempotency_key": args["idempotency_key"]}
+
+        token = secrets.token_urlsafe(32)
+        with self.tx() as db:
+            run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not run:
+                raise AgentStoreError("Run not found.", 404)
+            self._assert_lease(run, lease_token)
+            validate_run_transition(run["status"], "AWAITING_APPROVAL")
+            binding = compute_approval_binding(
+                owner_id, run_id, step["id"], step["tool_name"], args, target_version,
+                policy_version=POLICY_VERSION, resource_version=resource_version,
+            )
+            db.execute("UPDATE agent_steps SET approval_binding=? WHERE id=?", (binding, step["id"]))
+            db.execute(
+                """INSERT INTO agent_approvals(
+                    token, run_id, step_id, owner_id, tool_name, target_label,
+                    before_json, after_json, binding_hash, estimated_cost_micros,
+                    target_task_id, target_title, target_version, resource_version,
+                    policy_version, expires_at, decision, created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'PENDING',?)""",
+                (
+                    token, run_id, step["id"], owner_id, step["tool_name"], target_label,
+                    _json_dumps(before), _json_dumps(after), binding, 0,
+                    target_task_id, target_title, target_version, resource_version,
+                    POLICY_VERSION, now + APPROVAL_TTL_SECONDS, now,
+                ),
+            )
+            db.execute("UPDATE agent_steps SET status='AWAITING_APPROVAL', updated_at=? WHERE id=?", (now, step["id"]))
+            db.execute(
+                """UPDATE agent_runs SET status='AWAITING_APPROVAL', state_version=state_version+1,
+                   lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?""",
+                (now, run_id),
+            )
+            self._append_event(db, run_id, owner_id, "AWAITING_APPROVAL", {
+                "step_index": step["step_index"],
+                "tool_name": step["tool_name"],
+                "target_label": target_label,
+                "expires_at": now + APPROVAL_TTL_SECONDS,
+            })
+        return True
+
+    def finalize_run_verified(self, owner_id: str, run_id: str, *, lease_token: str | None = None) -> None:
+        now = int(time.time())
+        with self.tx() as db:
+            run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not run:
+                raise AgentStoreError("Run not found.", 404)
+            self._assert_lease(run, lease_token)
+            validate_run_transition(run["status"], "VERIFIED")
+            verified_count = db.execute(
+                "SELECT COUNT(*) FROM agent_steps WHERE owner_id=? AND run_id=? AND status='VERIFIED'",
+                (owner_id, run_id),
+            ).fetchone()[0]
+            summary = f"Completed and verified {verified_count} {'step' if verified_count == 1 else 'steps'}."
+            db.execute(
+                """UPDATE agent_runs SET status='VERIFIED', state_version=state_version+1,
+                   steps_completed=?, summary=?, lease_owner=NULL, lease_token=NULL,
+                   lease_expires_at=NULL, updated_at=? WHERE owner_id=? AND id=?""",
+                (verified_count, summary, now, owner_id, run_id),
+            )
+            self._append_event(db, run_id, owner_id, "VERIFIED", {"summary": summary, "steps_verified": verified_count})
+
+    def decide_approval_tx(
+        self,
+        owner_id: str,
+        run_id: str,
+        token: str,
+        decision: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        if decision not in ("APPROVED", "REJECTED"):
+            raise AgentStoreError("Decision must be APPROVED or REJECTED.", 422)
+        now = int(time.time())
+        stale_err: str | None = None
+        expired_err: str | None = None
+        with self.tx() as db:
+            run_row = db.execute(
+                "SELECT status, pause_requested, cancel_requested FROM agent_runs WHERE owner_id=? AND id=?",
+                (owner_id, run_id),
+            ).fetchone()
+            if not run_row:
+                raise AgentStoreError("Run not found.", 404)
+            pin = db.execute(
+                "SELECT * FROM agent_approvals WHERE token=? AND owner_id=? AND run_id=?",
+                (token, owner_id, run_id),
+            ).fetchone()
+            if not pin:
+                raise AgentStoreError("Approval not found for this owner.", 404)
+            if idempotency_key and pin["idempotency_key"] == idempotency_key and pin["decision"] != "PENDING":
+                if pin["decision"] == decision:
+                    return "REPLAYED", None
+                raise AgentStoreError("Idempotency key was already used with a different approval decision.", 409)
+            if run_row["status"] == "PAUSED" or run_row["pause_requested"]:
+                raise AgentStoreError("Run is paused. Resume the run before deciding this approval.", 409)
+            if run_row["status"] == "CANCELLED" or run_row["cancel_requested"]:
+                raise AgentStoreError("Run was cancelled. No approval can be executed.", 409)
+            if pin["decision"] != "PENDING":
+                raise AgentStoreError(f"Approval already finalized ({pin['decision']}).", 409)
+            if pin["expires_at"] <= now:
+                db.execute("UPDATE agent_approvals SET decision='EXPIRED', decided_at=?, decision_reason='ttl_expired', idempotency_key=? WHERE token=?", (now, idempotency_key, token))
+                db.execute("UPDATE agent_steps SET status='FAILED', error='Approval expired.', updated_at=? WHERE id=?", (now, pin["step_id"]))
+                db.execute("UPDATE agent_runs SET status='FAILED', state_version=state_version+1, error='Approval expired.', updated_at=? WHERE id=?", (now, run_id))
+                expired_err = "Approval expired. Start a new run."
+            else:
+                step = db.execute("SELECT * FROM agent_steps WHERE id=?", (pin["step_id"],)).fetchone()
+                if decision == "REJECTED":
+                    db.execute("UPDATE agent_approvals SET decision='REJECTED', decided_at=?, decision_reason='owner_rejected', idempotency_key=? WHERE token=?", (now, idempotency_key, token))
+                    db.execute("UPDATE agent_steps SET status='CANCELLED', updated_at=? WHERE id=?", (now, pin["step_id"]))
+                    db.execute("UPDATE agent_runs SET status='CANCELLED', state_version=state_version+1, summary='Cancelled by owner.', updated_at=? WHERE id=?", (now, run_id))
+                    self._append_event(db, run_id, owner_id, "CANCELLED", {"decision": "REJECTED", "tool_name": pin["tool_name"]})
+                    return "CANCELLED", None
+                step_args = json.loads(step["args_json"])
+                recomputed = compute_approval_binding(
+                    owner_id, run_id, pin["step_id"], pin["tool_name"], step_args, pin["target_version"],
+                    policy_version=pin["policy_version"], resource_version=pin["resource_version"],
+                )
+                if recomputed != pin["binding_hash"]:
+                    db.execute("UPDATE agent_approvals SET decision='STALE', decided_at=?, decision_reason='binding_mismatch', idempotency_key=? WHERE token=?", (now, idempotency_key, token))
+                    db.execute("UPDATE agent_steps SET status='FAILED', error='Approval binding mismatch.', updated_at=? WHERE id=?", (now, pin["step_id"]))
+                    db.execute("UPDATE agent_runs SET status='FAILED', state_version=state_version+1, error='Approval arguments were altered.', updated_at=? WHERE id=?", (now, run_id))
+                    stale_err = "Approval binding mismatch; execution blocked."
+                elif pin["tool_name"] == "complete_task":
+                    changed = db.execute(
+                        """UPDATE agent_tasks SET status='completed', version=version+1
+                           WHERE owner_id=? AND id=? AND title=? AND version=? AND status='open'""",
+                        (owner_id, pin["target_task_id"], pin["target_title"], pin["target_version"]),
+                    ).rowcount
+                    if changed != 1:
+                        db.execute("UPDATE agent_approvals SET decision='STALE', decided_at=?, decision_reason='target_changed', idempotency_key=? WHERE token=?", (now, idempotency_key, token))
+                        db.execute("UPDATE agent_steps SET status='FAILED', error='Task changed before approval.', updated_at=? WHERE id=?", (now, pin["step_id"]))
+                        db.execute("UPDATE agent_runs SET status='FAILED', state_version=state_version+1, error='Task changed before approval.', updated_at=? WHERE id=?", (now, run_id))
+                        stale_err = "Task changed before confirmation. Review and retry."
+                    else:
+                        db.execute("UPDATE agent_approvals SET decision='APPROVED', decided_at=?, decision_reason='owner_approved', idempotency_key=? WHERE token=?", (now, idempotency_key, token))
+                        verified = db.execute(
+                            "SELECT id, title, status, version FROM agent_tasks WHERE owner_id=? AND id=?",
+                            (owner_id, pin["target_task_id"]),
+                        ).fetchone()
+                        expected = {"id": pin["target_task_id"], "title": pin["target_title"], "status": "completed", "version": pin["target_version"] + 1}
+                        if not verified or dict(verified) != expected:
+                            raise AgentStoreError("Verification mismatch; database transaction rolled back.", 409)
+                        db.execute(
+                            """UPDATE agent_steps SET status='VERIFIED', checkpoint_json=?, result_json=?,
+                               evidence_json=?, updated_at=? WHERE id=?""",
+                            (
+                                _json_dumps({"verified_at": now}),
+                                _json_dumps(dict(verified)),
+                                _json_dumps([{"source": "agent_tasks", "task_id": verified["id"], "version": verified["version"]}]),
+                                now, pin["step_id"],
+                            ),
+                        )
+                        db.execute(
+                            """INSERT INTO agent_receipts(run_id, step_id, owner_id, tool_name, source, verified_json, binding_hash, recorded_at)
+                               VALUES(?,?,?,?,?,?,?,?)""",
+                            (run_id, pin["step_id"], owner_id, "complete_task", "owner-approval", _json_dumps(dict(verified)), pin["binding_hash"], now),
+                        )
+                        cont_token = secrets.token_urlsafe(24)
+                        db.execute(
+                            """UPDATE agent_runs
+                               SET steps_completed=steps_completed+1, status='RUNNING',
+                                   state_version=state_version+1, lease_owner='approval-continuation',
+                                   lease_token=?, lease_expires_at=?, updated_at=?
+                               WHERE id=?""",
+                            (cont_token, now + DEFAULT_LEASE_SECONDS, now, run_id),
+                        )
+                        self._append_event(db, run_id, owner_id, "STEP_VERIFIED", {
+                            "step_index": step["step_index"],
+                            "tool_name": "complete_task",
+                            "target_id": verified["id"],
+                        })
+                        return "ADVANCED", {"lease_token": cont_token}
+                elif pin["tool_name"] == "notify_external_webhook":
+                    db.execute("UPDATE agent_approvals SET decision='APPROVED', decided_at=?, decision_reason='owner_approved', idempotency_key=? WHERE token=?", (now, idempotency_key, token))
+                    intent_id = str(uuid.uuid4())
+                    db.execute(
+                        """INSERT INTO provider_intents(
+                            id, run_id, step_id, owner_id, provider_idempotency_key,
+                            destination, payload_json, status, created_at, updated_at
+                        ) VALUES(?,?,?,?,?,?,?,'PENDING',?,?)""",
+                        (intent_id, run_id, pin["step_id"], owner_id, step_args["idempotency_key"], step_args["destination"], _json_dumps(step_args), now, now),
+                    )
+                    db.execute("UPDATE agent_steps SET status='RUNNING', updated_at=? WHERE id=?", (now, pin["step_id"]))
+                    db.execute("UPDATE agent_runs SET status='RUNNING', state_version=state_version+1, updated_at=? WHERE id=?", (now, run_id))
+                    return "DISPATCH_EXTERNAL", {"step_id": pin["step_id"], "binding_hash": pin["binding_hash"]}
+        if expired_err:
+            raise AgentStoreError(expired_err, 409)
+        if stale_err:
+            raise AgentStoreError(stale_err, 409)
+        return "ADVANCED", None
+
+    def begin_external_dispatch(self, owner_id: str, run_id: str, step_id: str) -> dict[str, Any] | None:
+        now = int(time.time())
+        with self.tx() as db:
+            run = db.execute("SELECT * FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not run:
+                return None
+            intent = db.execute("SELECT * FROM provider_intents WHERE owner_id=? AND step_id=?", (owner_id, step_id)).fetchone()
+            if not intent:
+                return None
+            if intent["status"] == "UNKNOWN_OUTCOME":
+                raise AgentStoreError("Outcome unknown after timeout; reconcile before retrying.", 409)
+            if intent["status"] != "PENDING":
+                return None
+            if run["status"] in ("CANCELLED", "CANCELLATION_REQUESTED") or run["cancel_requested"]:
+                db.execute(
+                    "UPDATE provider_intents SET status='FAILED', detail='Cancelled before external dispatch.', updated_at=? WHERE id=? AND status='PENDING'",
+                    (now, intent["id"]),
+                )
+                db.execute("UPDATE agent_steps SET status='CANCELLED', updated_at=? WHERE id=?", (now, step_id))
+                return None
+            if run["status"] == "PAUSED" or run["pause_requested"]:
+                return None
+            changed = db.execute(
+                "UPDATE provider_intents SET status='DISPATCHED', updated_at=? WHERE id=? AND status='PENDING'",
+                (now, intent["id"]),
+            ).rowcount
+            if changed != 1:
+                return None
+            return dict(intent)
+
+    def finish_external_dispatch(
+        self,
+        owner_id: str,
+        run_id: str,
+        step_id: str,
+        intent: dict[str, Any],
+        binding_hash: str,
+        outcome: dict[str, Any],
+    ) -> str:
+        now = int(time.time())
+        if outcome.get("status", "FAILED") == "CONFIRMED":
+            with self.tx() as db:
+                run = db.execute("SELECT status, cancel_requested FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+                db.execute(
+                    "UPDATE provider_intents SET status='CONFIRMED', provider_ref=?, detail=?, updated_at=? WHERE id=?",
+                    (outcome.get("provider_ref"), outcome.get("detail", ""), now, intent["id"]),
+                )
+                verified = {"provider_ref": outcome.get("provider_ref"), "destination": intent["destination"], "idempotency_key": intent["provider_idempotency_key"]}
+                db.execute("UPDATE agent_steps SET status='VERIFIED', result_json=?, updated_at=? WHERE id=?", (_json_dumps(verified), now, step_id))
+                db.execute(
+                    """INSERT INTO agent_receipts(run_id, step_id, owner_id, tool_name, source, verified_json, binding_hash, recorded_at)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    (run_id, step_id, owner_id, "notify_external_webhook", "provider-confirmed", _json_dumps(verified), binding_hash, now),
+                )
+                cancelled = bool(run and (run["status"] in ("CANCELLED", "CANCELLATION_REQUESTED") or run["cancel_requested"]))
+                if run and not cancelled:
+                    db.execute("UPDATE agent_runs SET status='RUNNING', state_version=state_version+1, steps_completed=steps_completed+1, updated_at=? WHERE id=?", (now, run_id))
+                elif run and cancelled:
+                    db.execute("UPDATE agent_runs SET steps_completed=steps_completed+1, updated_at=? WHERE id=?", (now, run_id))
+                self._append_event(db, run_id, owner_id, "STEP_VERIFIED", {
+                    "tool_name": "notify_external_webhook",
+                    "provider_ref": outcome.get("provider_ref"),
+                    "completed_after_cancel": cancelled,
+                })
+                return "CONFIRMED_CANCELLED" if cancelled else "CONFIRMED"
+        detail = outcome.get("detail", "Dispatch failed")
+        with self.tx() as db:
+            db.execute("UPDATE provider_intents SET status='FAILED', detail=?, updated_at=? WHERE id=?", (detail, now, intent["id"]))
+            db.execute("UPDATE agent_steps SET status='FAILED', error=?, updated_at=? WHERE id=?", (detail, now, step_id))
+        self.fail_run(owner_id, run_id, detail, step_id=step_id)
+        return "FAILED"
+
+    def reconcile_intent_tx(
+        self,
+        owner_id: str,
+        run_id: str,
+        intent_id: str,
+        provider_confirmed: bool,
+        provider_ref: str = "",
+    ) -> bool:
+        now = int(time.time())
+        with self.tx() as db:
+            intent = db.execute(
+                "SELECT * FROM provider_intents WHERE owner_id=? AND run_id=? AND id=?",
+                (owner_id, run_id, intent_id),
+            ).fetchone()
+            if not intent:
+                raise AgentStoreError("Provider intent not found.", 404)
+            if intent["status"] != "UNKNOWN_OUTCOME":
+                raise AgentStoreError("Intent does not require reconciliation.", 409)
+            step = db.execute("SELECT * FROM agent_steps WHERE id=?", (intent["step_id"],)).fetchone()
+            if provider_confirmed:
+                verified = {"provider_ref": provider_ref or "reconciled", "destination": intent["destination"], "idempotency_key": intent["provider_idempotency_key"]}
+                db.execute("UPDATE provider_intents SET status='CONFIRMED', provider_ref=?, detail='Reconciled as confirmed', updated_at=? WHERE id=?", (verified["provider_ref"], now, intent_id))
+                db.execute("UPDATE agent_steps SET status='VERIFIED', result_json=?, error='', updated_at=? WHERE id=?", (_json_dumps(verified), now, intent["step_id"]))
+                db.execute(
+                    """INSERT INTO agent_receipts(run_id, step_id, owner_id, tool_name, source, verified_json, binding_hash, recorded_at)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    (run_id, intent["step_id"], owner_id, "notify_external_webhook", "provider-reconciled", _json_dumps(verified), step["approval_binding"], now),
+                )
+                run = db.execute("SELECT status, cancel_requested FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+                cancelled = bool(run and (run["status"] in ("CANCELLED", "CANCELLATION_REQUESTED") or run["cancel_requested"]))
+                if not cancelled:
+                    db.execute("UPDATE agent_runs SET status='RUNNING', state_version=state_version+1, error='', steps_completed=steps_completed+1, updated_at=? WHERE id=?", (now, run_id))
+                else:
+                    db.execute("UPDATE agent_runs SET steps_completed=steps_completed+1, updated_at=? WHERE id=?", (now, run_id))
+                self._append_event(db, run_id, owner_id, "RECONCILED", {
+                    "intent_id": intent_id,
+                    "confirmed": True,
+                    "completed_after_cancel": cancelled,
+                })
+                return not cancelled
+            db.execute("UPDATE provider_intents SET status='FAILED', detail='Reconciled as not delivered', updated_at=? WHERE id=?", (now, intent_id))
+            db.execute("UPDATE agent_steps SET status='FAILED', error='Reconciled as not delivered.', updated_at=? WHERE id=?", (now, intent["step_id"]))
+            db.execute("UPDATE agent_runs SET status='FAILED', state_version=state_version+1, error='External write confirmed absent after reconciliation.', updated_at=? WHERE id=?", (now, run_id))
+            self._append_event(db, run_id, owner_id, "RECONCILED", {"intent_id": intent_id, "confirmed": False})
+            return False
+
+    def pause_run_tx(self, owner_id: str, run_id: str) -> None:
+        with self.tx() as db:
+            row = db.execute("SELECT status FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not row:
+                raise AgentStoreError("Run not found.", 404)
+            if row["status"] in ("VERIFIED", "CANCELLED", "FAILED", "TIMED_OUT"):
+                raise AgentStoreError("Cannot pause a finalized run.", 409)
+            db.execute("UPDATE agent_runs SET pause_requested=1, status='PAUSED', state_version=state_version+1, updated_at=? WHERE id=?", (int(time.time()), run_id))
+            self._append_event(db, run_id, owner_id, "PAUSED", {"requested_by": "owner"})
+
+    def resume_run_tx(self, owner_id: str, run_id: str) -> None:
+        now = int(time.time())
+        with self.tx() as db:
+            row = db.execute(
+                "SELECT status, lease_owner, lease_expires_at FROM agent_runs WHERE owner_id=? AND id=?",
+                (owner_id, run_id),
+            ).fetchone()
+            if not row:
+                raise AgentStoreError("Run not found.", 404)
+            if row["status"] not in ("PAUSED", "INTERRUPTED"):
+                raise AgentStoreError("Only paused or interrupted runs can resume.", 409)
+            if row["lease_owner"] and row["lease_expires_at"] and row["lease_expires_at"] > now:
+                raise AgentStoreError("Run still has an active execution lease. Wait for it to finish before resuming.", 409)
+            db.execute("UPDATE agent_runs SET pause_requested=0, error='', state_version=state_version+1, updated_at=? WHERE id=?", (now, run_id))
+            self._append_event(db, run_id, owner_id, "RESUMED", {"from_status": row["status"]})
+
+    def cancel_run_tx(self, owner_id: str, run_id: str) -> None:
+        now = int(time.time())
+        with self.tx() as db:
+            row = db.execute("SELECT status FROM agent_runs WHERE owner_id=? AND id=?", (owner_id, run_id)).fetchone()
+            if not row:
+                raise AgentStoreError("Run not found.", 404)
+            if row["status"] in ("VERIFIED", "CANCELLED"):
+                return
+            db.execute("UPDATE agent_approvals SET decision='REJECTED', decided_at=?, decision_reason='run_cancelled' WHERE owner_id=? AND run_id=? AND decision='PENDING'", (now, owner_id, run_id))
+            db.execute("UPDATE agent_steps SET status='CANCELLED', updated_at=? WHERE owner_id=? AND run_id=? AND status IN ('PLANNED','AWAITING_APPROVAL')", (now, owner_id, run_id))
+            db.execute("UPDATE agent_runs SET cancel_requested=1, status='CANCELLED', state_version=state_version+1, lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL, summary='Cancelled by owner.', updated_at=? WHERE id=?", (now, run_id))
+            self._append_event(db, run_id, owner_id, "CANCELLED", {"requested_by": "owner"})

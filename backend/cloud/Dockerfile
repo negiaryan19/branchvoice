@@ -15,5 +15,6 @@ COPY migrations migrations
 
 FROM runtime AS test
 RUN pip install --no-cache-dir pytest==8.4.2 httpx==0.28.1
+COPY backend backend
 COPY tests/cloud tests/cloud
 CMD ["python", "-m", "pytest", "-q", "-s", "tests/cloud"]
