@@ -1,18 +1,20 @@
+x-cloud-env: &cloud-env
+  # Override DATABASE_URL with percent-encoded credentials if POSTGRES_PASSWORD contains reserved URI chars (e.g. @, :, /).
+  DATABASE_URL: ${DATABASE_URL_DOCKER:-postgresql+psycopg://${POSTGRES_USER:-branchvoice}:${POSTGRES_PASSWORD:-branchvoice}@postgres/${POSTGRES_DB:-branchvoice}}
+  REDIS_URL: redis://redis:6379/0
+  BRANCHVOICE_AGENT_EXECUTION_MODE: ${BRANCHVOICE_AGENT_EXECUTION_MODE:-celery}
+  BRANCHVOICE_ALLOW_OPEN_OWNER_REGISTRATION: ${BRANCHVOICE_ALLOW_OPEN_OWNER_REGISTRATION:-false}
+  BRANCHVOICE_MAX_CONCURRENT_RUNS_PER_OWNER: ${BRANCHVOICE_MAX_CONCURRENT_RUNS_PER_OWNER:-10}
+  BRANCHVOICE_AGENT_LEASE_SECONDS: ${BRANCHVOICE_AGENT_LEASE_SECONDS:-30}
+  BRANCHVOICE_CELERY_QUEUES: celery,agent,recovery
+
 x-cloud: &cloud
   image: branchvoice-cloud:dev
   build:
     context: .
     dockerfile: backend/cloud/Dockerfile
     target: runtime
-  environment:
-    # Override DATABASE_URL with percent-encoded credentials if POSTGRES_PASSWORD contains reserved URI chars (e.g. @, :, /).
-    DATABASE_URL: ${DATABASE_URL_DOCKER:-postgresql+psycopg://${POSTGRES_USER:-branchvoice}:${POSTGRES_PASSWORD:-branchvoice}@postgres/${POSTGRES_DB:-branchvoice}}
-    REDIS_URL: redis://redis:6379/0
-    BRANCHVOICE_AGENT_EXECUTION_MODE: ${BRANCHVOICE_AGENT_EXECUTION_MODE:-celery}
-    BRANCHVOICE_ALLOW_OPEN_OWNER_REGISTRATION: ${BRANCHVOICE_ALLOW_OPEN_OWNER_REGISTRATION:-false}
-    BRANCHVOICE_MAX_CONCURRENT_RUNS_PER_OWNER: ${BRANCHVOICE_MAX_CONCURRENT_RUNS_PER_OWNER:-10}
-    BRANCHVOICE_AGENT_LEASE_SECONDS: ${BRANCHVOICE_AGENT_LEASE_SECONDS:-30}
-    BRANCHVOICE_CELERY_QUEUES: celery,agent,recovery
+  environment: *cloud-env
   restart: unless-stopped
 
 x-ready: &ready
@@ -57,8 +59,7 @@ services:
     <<: *cloud
     depends_on: *ready
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-branchvoice}:${POSTGRES_PASSWORD:-branchvoice}@postgres/${POSTGRES_DB:-branchvoice}
-      REDIS_URL: redis://redis:6379/0
+      <<: *cloud-env
       GROQ_API_KEY: ${GROQ_API_KEY:-}
     ports: ["127.0.0.1:8800:8800"]
     stop_grace_period: 15s
@@ -80,8 +81,7 @@ services:
     <<: *cloud
     depends_on: *ready
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-branchvoice}:${POSTGRES_PASSWORD:-branchvoice}@postgres/${POSTGRES_DB:-branchvoice}
-      REDIS_URL: redis://redis:6379/0
+      <<: *cloud-env
       BRANCHVOICE_EXECUTION_MODE: ${BRANCHVOICE_EXECUTION_MODE:-native}
       BRANCHVOICE_DISPATCH_POLL_SECONDS: ${BRANCHVOICE_DISPATCH_POLL_SECONDS:-0.1}
     stop_grace_period: 15s
@@ -91,8 +91,7 @@ services:
     <<: *cloud
     depends_on: *ready
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-branchvoice}:${POSTGRES_PASSWORD:-branchvoice}@postgres/${POSTGRES_DB:-branchvoice}
-      REDIS_URL: redis://redis:6379/0
+      <<: *cloud-env
       BRANCHVOICE_SUPERVISOR_INTERVAL_SECONDS: ${BRANCHVOICE_SUPERVISOR_INTERVAL_SECONDS:-5}
     stop_grace_period: 15s
     command: python -m backend.cloud.supervisor
