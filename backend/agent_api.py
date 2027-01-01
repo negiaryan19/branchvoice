@@ -12,14 +12,17 @@ import os
 from pathlib import Path
 from typing import Any, Literal
 
+from anyio import to_thread
 from fastapi import APIRouter, Cookie, Header, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import storage
 from .cloud.agent_engine import AgentEngine
 from .cloud.agent_store import AgentStore, AgentStoreError
+from .cloud.agent_tasks import CloudAgentBackendUnavailableError
 from .cloud.health import probe_cloud_dependencies
+from .cloud.migrations_meta import EXPECTED_MIGRATION_LABEL
 
 router = APIRouter()
 SESSION_COOKIE = "bv_owner_session"
@@ -40,9 +43,27 @@ def _backend_label(store: Any) -> str:
     return getattr(store, "backend_name", "local-durable-sqlite")
 
 
+def _cookie_secure() -> bool:
+    return os.getenv("BRANCHVOICE_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _set_session_cookie(response: Response, raw_token: str) -> None:
+    response.set_cookie(
+        SESSION_COOKIE,
+        raw_token,
+        httponly=True,
+        samesite="strict",
+        secure=_cookie_secure(),
+        path="/",
+        max_age=86400 * 7,
+    )
+
+
 def get_default_store():
     global _CACHE_KEY, _STORE, _ENGINE
     db_url = os.getenv("DATABASE_URL", "").strip()
+    exec_mode = os.getenv("BRANCHVOICE_AGENT_EXECUTION_MODE", "inline").strip().casefold()
+    require_pg = os.getenv("BRANCHVOICE_REQUIRE_POSTGRES", "").strip().lower() in ("1", "true", "yes")
     if _is_postgres_url(db_url):
         cache_key = f"pg:{db_url}"
         if _STORE is None or _CACHE_KEY != cache_key:
@@ -58,6 +79,14 @@ def get_default_store():
             if old_store is not None and hasattr(old_store, "dispose"):
                 old_store.dispose()
         return _STORE
+    if db_url:
+        raise CloudAgentBackendUnavailableError(
+            "DATABASE_URL is set to a non-PostgreSQL scheme; refusing silent fallback to SQLite."
+        )
+    if exec_mode == "celery" or require_pg:
+        raise CloudAgentBackendUnavailableError(
+            "PostgreSQL DATABASE_URL is required in durable/celery mode; refusing fallback to SQLite."
+        )
     db_path = storage.current_data() / "agent.sqlite3"
     cache_key = f"sqlite:{db_path}"
     if _STORE is None or _CACHE_KEY != cache_key:
@@ -151,6 +180,18 @@ class CreateAgentTaskRequest(StrictBody):
 @router.get("/agent")
 def agent_page():
     target = WORKSPACE_DIST if WORKSPACE_DIST.is_file() else LEGACY_UI
+    if not target.is_file():
+        return JSONResponse(
+            {
+                "detail": (
+                    "Workspace UI assets are not bundled in this API runtime image. "
+                    "Open the dedicated frontend service (e.g. http://127.0.0.1:8080/agent) "
+                    "or build frontend/dist."
+                )
+            },
+            status_code=503,
+            headers={"Cache-Control": "no-store"},
+        )
     return FileResponse(target, headers={"X-Frame-Options": "DENY", "Cache-Control": "no-store"})
 
 
@@ -168,7 +209,7 @@ def agent_status():
     return {
         "backend": _backend_label(engine.store),
         "execution_mode": "celery" if _is_async_celery_mode(engine.store) else "inline",
-        "postgres_migration": "0008_durable_execution_runtime",
+        "postgres_migration": EXPECTED_MIGRATION_LABEL,
         "cloud_stack": deps["status"],
         "execution_ready": deps["execution_ready"],
         "cloud_reasons": deps["reasons"],
@@ -191,6 +232,16 @@ def agent_ready(response: Response):
     return deps
 
 
+@router.get("/api/agent/session")
+def read_session(
+    authorization: str | None = Header(default=None),
+    bv_owner_session: str | None = Cookie(default=None),
+):
+    owner = _require_owner(authorization, bv_owner_session)
+    store = get_default_store()
+    return {"owner_id": owner["owner_id"], "username": owner["username"], "backend": _backend_label(store)}
+
+
 @router.post("/api/agent/session")
 def ensure_local_session(
     response: Response,
@@ -198,25 +249,42 @@ def ensure_local_session(
     bv_owner_session: str | None = Cookie(default=None),
 ):
     store = get_default_store()
-    existing = store.authenticate_session(_extract_token(authorization, bv_owner_session))
+    bearer_supplied = bool(authorization and authorization.strip())
+    raw_token = _extract_token(authorization, bv_owner_session)
+    existing = store.authenticate_session(raw_token)
     if existing:
+        if bearer_supplied and raw_token:
+            _set_session_cookie(response, raw_token)
         return {"owner_id": existing["owner_id"], "username": existing["username"], "backend": _backend_label(store)}
+    if bearer_supplied:
+        raise HTTPException(401, "Invalid, expired, or revoked session token.")
     if (
         _backend_label(store) == "postgres-durable"
         and os.getenv("BRANCHVOICE_ALLOW_OPEN_OWNER_REGISTRATION", "").lower() != "true"
     ):
         raise HTTPException(403, "Anonymous local-owner session bootstrap is disabled in PostgreSQL mode.")
-    owner_id, raw_token = store.ensure_owner("local-owner")
-    response.set_cookie(
-        SESSION_COOKIE,
-        raw_token,
-        httponly=True,
-        samesite="strict",
-        secure=False,  # loopback http://127.0.0.1 only
-        path="/",
-        max_age=86400 * 7,
-    )
+    owner_id, new_token = store.ensure_owner("local-owner")
+    _set_session_cookie(response, new_token)
     return {"owner_id": owner_id, "username": "local-owner", "backend": _backend_label(store)}
+
+
+@router.post("/api/agent/logout")
+def logout_session(
+    response: Response,
+    authorization: str | None = Header(default=None),
+    bv_owner_session: str | None = Cookie(default=None),
+):
+    store = get_default_store()
+    raw_token = _extract_token(authorization, bv_owner_session)
+    revoked = bool(store.revoke_session(raw_token)) if raw_token else False
+    response.delete_cookie(
+        SESSION_COOKIE,
+        path="/",
+        samesite="strict",
+        httponly=True,
+        secure=_cookie_secure(),
+    )
+    return {"logged_out": True, "revoked": revoked}
 
 
 @router.post("/api/agent/owners")
@@ -542,30 +610,49 @@ async def stream_run_events(
     run_id: str,
     request: Request,
     last_event_id: int = Header(default=0, ge=0),
-    cursor: int | None = None,
+    cursor: int | None = Query(default=None, ge=0),
     authorization: str | None = Header(default=None),
     bv_owner_session: str | None = Cookie(default=None),
 ):
-    owner = _require_owner(authorization, bv_owner_session)
+    raw_token = _extract_token(authorization, bv_owner_session)
+    owner = await to_thread.run_sync(_require_owner, authorization, bv_owner_session)
     store = get_default_store()
     try:
-        initial = store.get_run_bundle(owner["owner_id"], run_id)
+        initial_status = await to_thread.run_sync(
+            lambda: store.get_run_status(owner["owner_id"], run_id)
+            if hasattr(store, "get_run_status")
+            else store.get_run_bundle(owner["owner_id"], run_id)["run"]["status"]
+        )
     except AgentStoreError as exc:
         raise _map_error(exc) from exc
+    if initial_status is None:
+        raise HTTPException(404, "Run not found.")
 
-    start_cursor = cursor if cursor is not None else last_event_id
+    start_cursor = max(cursor or 0, last_event_id)
 
     async def gen():
         cur = start_cursor
-        for _ in range(15):
+        rolled_over = True
+        for _ in range(45):
             if await request.is_disconnected():
+                rolled_over = False
                 break
-            batch = store.events_after(owner["owner_id"], run_id, cur)
+            valid = await to_thread.run_sync(store.authenticate_session, raw_token)
+            if not valid:
+                rolled_over = False
+                yield f"event: end\ndata: {json.dumps({'status': 'UNAUTHENTICATED'})}\n\n"
+                break
+            batch = await to_thread.run_sync(store.events_after, owner["owner_id"], run_id, cur)
             for ev in batch:
                 cur = ev["event_id"]
                 yield f"id: {cur}\nevent: agent\ndata: {json.dumps(ev)}\n\n"
-            status = store.get_run_bundle(owner["owner_id"], run_id)["run"]["status"]
+            status = await to_thread.run_sync(
+                lambda: store.get_run_status(owner["owner_id"], run_id)
+                if hasattr(store, "get_run_status")
+                else store.get_run_bundle(owner["owner_id"], run_id)["run"]["status"]
+            )
             if status in ("VERIFIED", "FAILED", "CANCELLED", "TIMED_OUT") and not batch:
+                rolled_over = False
                 yield f"event: end\ndata: {json.dumps({'status': status})}\n\n"
                 break
             if not batch:
@@ -573,8 +660,9 @@ async def stream_run_events(
                 await asyncio.sleep(0.35)
             else:
                 await asyncio.sleep(0.05)
+        if rolled_over:
+            yield f"event: rollover\ndata: {json.dumps({'cursor': cur})}\n\n"
 
-    _ = initial
     return StreamingResponse(
         gen(),
         media_type="text/event-stream",

@@ -84,8 +84,9 @@ def dispatch_one_agent_outbox(
         )
         log_event(
             logger, logging.WARNING, "outbox_dispatch_failed",
-            outbox_id=outbox_id, run_id=intent.get("run_id"), worker_id=wid,
-            outcome=outcome, error_type=type(exc).__name__,
+            outbox_id=outbox_id, run_id=intent.get("run_id"), owner_id=intent.get("owner_id"),
+            worker_id=wid, topic=intent.get("topic"), attempt=int(intent.get("attempts") or 1),
+            outcome=outcome, error_type=type(exc).__name__, error=str(exc),
         )
         return True
 
@@ -152,11 +153,19 @@ def run_dispatcher_loop() -> None:
                 did_work = dispatch_one()
                 if not did_work:
                     stop.wait(poll_interval)
-            except (OperationalError, BrokerError):
-                logger.exception("Dispatch unavailable; pending intents remain durable in PostgreSQL")
+            except (OperationalError, BrokerError) as exc:
+                log_event(
+                    logger, logging.ERROR, "dispatcher_dependency_unavailable",
+                    worker_id=wid, error_type=type(exc).__name__, error=str(exc),
+                    retry_after_seconds=1.0,
+                )
                 stop.wait(1.0)
-            except Exception:
-                logger.exception("Unexpected dispatcher error; retrying loop")
+            except Exception as exc:
+                log_event(
+                    logger, logging.ERROR, "dispatcher_loop_error",
+                    worker_id=wid, error_type=type(exc).__name__, error=str(exc),
+                    retry_after_seconds=1.0,
+                )
                 stop.wait(1.0)
     finally:
         if _AGENT_STORE is not None:
@@ -169,4 +178,9 @@ def run_dispatcher_loop() -> None:
 
 
 if __name__ == "__main__":
+    level_name = os.getenv("LOG_LEVEL", "INFO").strip().upper()
+    level = getattr(logging, level_name, logging.INFO)
+    if not isinstance(level, int):
+        level = logging.INFO
+    logging.basicConfig(level=level)
     run_dispatcher_loop()

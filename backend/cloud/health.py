@@ -15,7 +15,8 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
-EXPECTED_MIGRATION_HEAD = "0008"
+from .migrations_meta import EXPECTED_MIGRATION_HEAD, is_expected_migration
+
 _MAX_OUTSTANDING_DNS = 4
 _DNS_SEMAPHORE = threading.BoundedSemaphore(_MAX_OUTSTANDING_DNS)
 
@@ -149,9 +150,9 @@ def _probe_postgres_runtime(db_url: str, heartbeat_max_age: int = 35) -> dict[st
         try:
             with eng.connect() as conn:
                 conn.execute(text("SELECT 1"))
-                rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
-                out["migration_current"] = str(rev) if rev is not None else None
-                out["migration_ok"] = out["migration_current"] == EXPECTED_MIGRATION_HEAD
+                migration_ok, rev = is_expected_migration(conn)
+                out["migration_current"] = rev
+                out["migration_ok"] = migration_ok
                 if out["migration_ok"]:
                     now = int(time.time())
                     cutoff = now - heartbeat_max_age

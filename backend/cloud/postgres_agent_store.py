@@ -404,18 +404,38 @@ class PostgresAgentStore:
             return None
         return {"owner_id": _uuid_str(row["owner_id"]), "username": row["username"], "session_id": session_uuid}
 
-    def revoke_session(self, raw_token: str | None) -> None:
+    def revoke_session(self, raw_token: str | None) -> bool:
         if not raw_token or "." not in raw_token:
-            return
+            return False
         try:
             session_uuid = str(uuid.UUID(raw_token.split(".", 1)[0]))
         except ValueError:
-            return
+            return False
         with self.engine.begin() as conn:
+            row = conn.execute(
+                text("""SELECT token_hash, token_salt, revoked
+                        FROM owner_sessions WHERE session_id = :sid FOR UPDATE"""),
+                {"sid": session_uuid},
+            ).mappings().first()
+            if not row or not verify_secret(raw_token, row["token_hash"], row["token_salt"]):
+                return False
+            if row["revoked"]:
+                return False
             conn.execute(
                 text("UPDATE owner_sessions SET revoked = true WHERE session_id = :sid"),
                 {"sid": session_uuid},
             )
+            return True
+
+    def get_run_status(self, owner_id: str, run_id: str) -> str | None:
+        owner_uuid = _validate_uuid(owner_id, "owner_id")
+        run_uuid = _validate_uuid(run_id, "run_id")
+        with self.engine.connect() as conn:
+            val = conn.execute(
+                text("SELECT status FROM agent_runs WHERE owner_id = :oid AND id = :rid"),
+                {"oid": owner_uuid, "rid": run_uuid},
+            ).scalar()
+        return str(val) if val is not None else None
 
     # ---------- Conversations & Messages ----------
     def create_conversation(self, owner_id: str, title: str) -> dict[str, Any]:

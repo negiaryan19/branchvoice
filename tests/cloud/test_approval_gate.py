@@ -342,8 +342,9 @@ def test_populated_0002_database_upgrade_recovery_and_missing_evidence(monkeypat
             )
 
         command.upgrade(cfg, "head")
+        from backend.cloud.migrations_meta import EXPECTED_MIGRATION_HEAD
         with db.connect() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0004"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == EXPECTED_MIGRATION_HEAD
 
         monkeypatch.setattr(storage, "engine", db)
 

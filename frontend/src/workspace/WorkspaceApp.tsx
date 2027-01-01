@@ -2,11 +2,16 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react'
 import {
   WorkspaceApiError,
+  checkAgentSession,
+  fetchAgentStatus,
+  fetchAgentTasks,
+  fetchPendingAgentApprovals,
   fetchWorkspaceState,
   newRequestId,
   sendCommand,
   sendDecision,
 } from './api'
+import type { AgentSessionInfo, AgentTaskItem } from './api'
 import { useVoiceInput } from './useVoiceInput'
 import { Sidebar } from './components/Sidebar'
 import { Composer } from './components/Composer'
@@ -19,10 +24,12 @@ import { EvalLabView } from './components/EvalLabView'
 import { SettingsView } from './components/SettingsView'
 import { AgentView } from './components/AgentView'
 import type {
+  AgentStatusResponse,
   ComposerPhase,
   InputSource,
   InspectorSelection,
   NavRoute,
+  RuntimeConfig,
   SpeechLang,
   TaskFilter,
   TaskItem,
@@ -82,6 +89,11 @@ export function WorkspaceApp() {
   const [theme, setTheme] = useState<ThemePreference>(readStoredTheme)
   const [lang, setLang] = useState<SpeechLang>(readStoredLang)
   const [state, setState] = useState<WorkspaceState | null>(null)
+  const [agentStatus, setAgentStatus] = useState<AgentStatusResponse | null>(null)
+  const [durableMode, setDurableMode] = useState<boolean | null>(null)
+  const [durableSession, setDurableSession] = useState<AgentSessionInfo | null>(null)
+  const [durableTasks, setDurableTasks] = useState<AgentTaskItem[]>([])
+  const [durablePendingCount, setDurablePendingCount] = useState(0)
   const [loadError, setLoadError] = useState('')
   const [filter, setFilter] = useState<TaskFilter>('all')
 
@@ -95,6 +107,7 @@ export function WorkspaceApp() {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   // Retains the same request_id across transport retries for identical payload so retries never duplicate tasks.
   const retryRef = useRef<{ requestId: string; text: string; source: InputSource } | null>(null)
+  const durableGenRef = useRef(0)
 
   const voice = useVoiceInput(transcript => {
     setText(transcript)
@@ -149,8 +162,51 @@ export function WorkspaceApp() {
     setRoute(next)
   }, [])
 
+  const refreshDurable = useCallback(async (knownSession?: AgentSessionInfo | null) => {
+    const gen = ++durableGenRef.current
+    const sess = knownSession === undefined ? await checkAgentSession() : knownSession
+    if (gen !== durableGenRef.current) return
+    setDurableSession(sess)
+    if (!sess) {
+      setDurableTasks([])
+      setDurablePendingCount(0)
+      return
+    }
+    const [taskRes, pendingRes] = await Promise.all([
+      fetchAgentTasks(),
+      fetchPendingAgentApprovals().catch(() => ({ approvals: [] })),
+    ])
+    if (gen !== durableGenRef.current) return
+    setDurableTasks(taskRes.tasks)
+    setDurablePendingCount(pendingRes.approvals.length)
+  }, [])
+
   const refresh = useCallback(async () => {
     try {
+      let mode = durableMode
+      if (mode === null) {
+        try {
+          const st = await fetchAgentStatus()
+          setAgentStatus(st)
+          mode = st.backend === 'postgres-durable'
+          setDurableMode(mode)
+        } catch (err) {
+          // Only fall back to legacy /api/tasks when /api/agent/status is absent (404), never on PG errors.
+          if (err instanceof WorkspaceApiError && err.info.status === 404) {
+            mode = false
+            setDurableMode(false)
+          } else {
+            throw err
+          }
+        }
+      }
+      if (mode) {
+        const st = await fetchAgentStatus()
+        setAgentStatus(st)
+        await refreshDurable()
+        setLoadError('')
+        return null
+      }
       const data = await fetchWorkspaceState()
       setState(data)
       setLoadError('')
@@ -159,7 +215,19 @@ export function WorkspaceApp() {
       setLoadError(err instanceof Error ? err.message : 'Unable to reach BranchVoice.')
       return null
     }
-  }, [])
+  }, [durableMode, refreshDurable])
+
+  const handleDurableSessionChange = useCallback((sess: AgentSessionInfo | null) => {
+    durableGenRef.current += 1
+    setDurableSession(sess)
+    if (!sess) {
+      setDurableTasks([])
+      setDurablePendingCount(0)
+    }
+    if (durableMode) {
+      void refreshDurable(sess).catch(() => {})
+    }
+  }, [durableMode, refreshDurable])
 
   useEffect(() => {
     void refresh()
@@ -303,14 +371,32 @@ export function WorkspaceApp() {
     textareaRef.current?.focus()
   }, [voice])
 
-  const tasks = state?.tasks ?? []
-  const pending = state?.pending ?? []
+  const tasks = durableMode ? durableTasks : (state?.tasks ?? [])
+  const pending = durableMode ? [] : (state?.pending ?? [])
+  const effectivePendingCount = durableMode ? durablePendingCount : pending.length
+  const durableConfig: RuntimeConfig | null = durableMode && agentStatus
+    ? {
+      mode: 'rules',
+      provider: agentStatus.backend,
+      model: null,
+      anthropic_key_configured: agentStatus.anthropic_key_configured,
+      cost_label: 'Offline rules · $0 model API spend',
+      voice_mode: 'browser',
+      lite_url: '',
+      pr_url: null,
+    }
+    : null
+  const effectiveConfig = durableMode ? durableConfig : (state?.config ?? null)
   const openCount = tasks.filter(t => t.status === 'open').length
-  const summaryText = state
-    ? `${openCount} open ${openCount === 1 ? 'task' : 'tasks'} · ${pending.length} waiting for you`
-    : loadError
-      ? 'Local backend unreachable'
-      : 'Loading workspace…'
+  const summaryText = durableMode
+    ? (durableSession
+      ? `${openCount} open ${openCount === 1 ? 'task' : 'tasks'} · ${durablePendingCount} waiting for you`
+      : 'Sign in via Agent to view your PostgreSQL workspace')
+    : state
+      ? `${openCount} open ${openCount === 1 ? 'task' : 'tasks'} · ${pending.length} waiting for you`
+      : loadError
+        ? 'Local backend unreachable'
+        : 'Loading workspace…'
 
   const headerMeta: Record<NavRoute, { eyebrow: string; title: string; subtitle: string }> = {
     today: { eyebrow: formatTodayDate(), title: 'Today', subtitle: summaryText },
@@ -323,34 +409,39 @@ export function WorkspaceApp() {
     approvals: {
       eyebrow: 'Decision queue',
       title: 'Approvals',
-      subtitle: pending.length ? `${pending.length} pending confirmation · expires automatically in 5 min` : 'Nothing waiting for your decision',
+      subtitle: effectivePendingCount ? `${effectivePendingCount} pending confirmation · expires automatically in 5 min` : 'Nothing waiting for your decision',
     },
     history: {
       eyebrow: 'Audit log',
       title: 'History',
-      subtitle: state ? `${state.total_receipts} verified ${state.total_receipts === 1 ? 'receipt' : 'receipts'} stored locally` : 'Loading receipts…',
+      subtitle: durableMode
+        ? 'Inspect verified receipts per run in Agent'
+        : (state ? `${state.total_receipts} verified ${state.total_receipts === 1 ? 'receipt' : 'receipts'} stored locally` : 'Loading receipts…'),
     },
     eval: {
       eyebrow: 'Phase 3.5 verification',
       title: 'Eval lab',
-      subtitle: 'Isolated 70-prompt regression suite (Batches A/B + Unseen 30) & real-microphone WER checks',
+      subtitle: durableMode
+        ? 'Offline evaluation lab runs in local SQLite mode'
+        : 'Isolated 70-prompt regression suite (Batches A/B + Unseen 30) & real-microphone WER checks',
     },
     settings: {
       eyebrow: 'Preferences',
       title: 'Settings',
-      subtitle: state?.config.cost_label ?? 'Local configuration and status',
+      subtitle: effectiveConfig?.cost_label ?? 'Local configuration and status',
     },
   }
 
   const head = headerMeta[route]
+  const hideInspector = durableMode || route === 'agent' || route === 'eval'
 
   return (
-    <div className={`bv-shell ${route === 'agent' || route === 'eval' ? 'no-inspector' : ''}`}>
+    <div className={`bv-shell ${hideInspector ? 'no-inspector' : ''}`}>
       <a className="bv-skip" href="#bv-main-content">Skip to main content</a>
       <Sidebar
         route={route}
-        pendingCount={pending.length}
-        config={state?.config ?? null}
+        pendingCount={effectivePendingCount}
+        config={effectiveConfig}
         onNavigate={navigate}
       />
 
@@ -385,7 +476,7 @@ export function WorkspaceApp() {
           </div>
         )}
 
-        {(route === 'today' || route === 'tasks') && (
+        {!durableMode && (route === 'today' || route === 'tasks') && (
           <Composer
             text={text}
             source={source}
@@ -434,7 +525,66 @@ export function WorkspaceApp() {
         )}
 
         <div style={{ marginTop: route === 'tasks' ? 20 : 0 }}>
-          {route === 'today' && (
+          {durableMode && route === 'today' && (
+            <section className="bv-card bv-card-pad">
+              <h2 className="bv-h2">Durable PostgreSQL + Celery workspace</h2>
+              <p className="bv-small">
+                Connected to <strong className="mono">{agentStatus?.backend}</strong> ({agentStatus?.execution_mode} mode,
+                migration <code className="mono">{agentStatus?.postgres_migration}</code>, cloud stack:{' '}
+                <strong>{agentStatus?.cloud_stack}</strong>). Legacy SQLite task endpoints are intentionally not mounted here.
+              </p>
+              <button type="button" className="bv-btn bv-btn-primary" onClick={() => navigate('agent')}>
+                Open Agent workspace
+              </button>
+            </section>
+          )}
+
+          {durableMode && route === 'tasks' && (
+            <section className="bv-card bv-card-pad">
+              <div className="bv-section-head">
+                <h2 className="bv-h2" style={{ margin: 0 }}>Owner tasks ({durableTasks.length})</h2>
+                <button type="button" className="bv-btn bv-btn-compact bv-btn-primary" onClick={() => navigate('agent')}>
+                  Manage in Agent
+                </button>
+              </div>
+              {!durableSession ? (
+                <p className="bv-small">Sign in inside the Agent workspace to view your owner-scoped PostgreSQL tasks.</p>
+              ) : durableTasks.length === 0 ? (
+                <p className="bv-small">No tasks yet. Create one in the Agent workspace.</p>
+              ) : (
+                <div className="bv-choice-list">
+                  {durableTasks.map(t => (
+                    <div key={t.id} className="bv-diff-row" style={{ borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+                      <span><strong className="mono">#{t.id}</strong> · {t.title}</span>
+                      <span className={`bv-status-text ${t.status === 'completed' ? 'ok' : ''}`}>{t.status}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {durableMode && (route === 'approvals' || route === 'history' || route === 'eval') && (
+            <section className="bv-card bv-card-pad">
+              <h2 className="bv-h2">
+                {route === 'eval' ? 'Eval lab runs in local SQLite mode' : 'Available in Agent workspace'}
+              </h2>
+              <p className="bv-small">
+                {route === 'eval'
+                  ? 'Isolated evaluation suites require the local SQLite backend so they never touch durable PostgreSQL data.'
+                  : route === 'approvals'
+                    ? `${durablePendingCount} pending ${durablePendingCount === 1 ? 'approval' : 'approvals'} tracked in PostgreSQL. Review and decide them inside Agent.`
+                    : 'Verified execution receipts, tool invocations, and event timelines are shown per run inside Agent.'}
+              </p>
+              {route !== 'eval' && (
+                <button type="button" className="bv-btn bv-btn-primary" onClick={() => navigate('agent')}>
+                  Open Agent workspace
+                </button>
+              )}
+            </section>
+          )}
+
+          {!durableMode && route === 'today' && (
             <TodayView
               tasks={tasks}
               pending={pending}
@@ -448,7 +598,7 @@ export function WorkspaceApp() {
             />
           )}
 
-          {route === 'tasks' && (
+          {!durableMode && route === 'tasks' && (
             <TasksView
               tasks={tasks}
               filter={filter}
@@ -460,7 +610,7 @@ export function WorkspaceApp() {
             />
           )}
 
-          {route === 'approvals' && (
+          {!durableMode && route === 'approvals' && (
             <ApprovalsView
               pending={pending}
               busy={busy}
@@ -469,7 +619,7 @@ export function WorkspaceApp() {
             />
           )}
 
-          {route === 'history' && (
+          {!durableMode && route === 'history' && (
             <HistoryView
               initialReceipts={state?.receipts ?? []}
               selection={selection}
@@ -477,26 +627,28 @@ export function WorkspaceApp() {
             />
           )}
 
-          {route === 'agent' && <AgentView defaultLang={lang} />}
+          {route === 'agent' && (
+            <AgentView defaultLang={lang} onSessionChange={handleDurableSessionChange} />
+          )}
 
-          {route === 'eval' && <EvalLabView defaultLang={lang} />}
+          {!durableMode && route === 'eval' && <EvalLabView defaultLang={lang} />}
 
           {route === 'settings' && (
             <SettingsView
               theme={theme}
               lang={lang}
-              config={state?.config ?? null}
+              config={effectiveConfig}
               taskCount={tasks.length}
-              receiptCount={state?.total_receipts ?? 0}
+              receiptCount={durableMode ? 0 : (state?.total_receipts ?? 0)}
               onThemeChange={setTheme}
               onLangChange={setLang}
-              onOpenEval={() => navigate('eval')}
+              onOpenEval={() => navigate(durableMode ? 'agent' : 'eval')}
             />
           )}
         </div>
       </main>
 
-      {route !== 'agent' && route !== 'eval' && (
+      {!hideInspector && (
         <Inspector
           selection={selection}
           config={state?.config ?? null}
