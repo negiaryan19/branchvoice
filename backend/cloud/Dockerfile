@@ -7,6 +7,7 @@ COPY backend/__init__.py backend/__init__.py
 COPY backend/checks.py backend/checks.py
 COPY backend/agent_api.py backend/agent_api.py
 COPY backend/repository.py backend/repository.py
+COPY backend/sentinel.py backend/sentinel.py
 COPY backend/storage.py backend/storage.py
 COPY backend/cloud backend/cloud
 COPY fixtures fixtures
