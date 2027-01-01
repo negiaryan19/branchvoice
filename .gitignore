@@ -20,3 +20,4 @@ dist-cloud/
 *.log
 branchvoice.egg-info/
 TASK_RESULTS_LIVE.md
+artifacts/

@@ -29,7 +29,7 @@ DATABASE_URL = (
 if IS_POSTGRES:
     from fastapi.testclient import TestClient
     from sqlalchemy import create_engine, text
-    from sqlalchemy.exc import IntegrityError, ProgrammingError, DBAPIError
+    from sqlalchemy.exc import IntegrityError, DBAPIError
 
     from backend import agent_api, storage
     from backend.cloud.agent_engine import AgentEngine
@@ -228,7 +228,6 @@ class PostgresAgentStoreIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(bundle["run"]["status"], "AWAITING_APPROVAL")
         token = bundle["approvals"][0]["token"]
-        step_id = bundle["steps"][0]["id"]
         run_id = bundle["run"]["id"]
 
         # DB trigger blocks altering snapshot fields even while PENDING!
@@ -638,7 +637,8 @@ class PostgresAgentStoreIntegrationTests(unittest.TestCase):
     def test_13_coderabbit_round2_dispatch_lease_legacy_hash_and_terminal_guard(self):
         # 1. Legacy idempotency hash (without conversation_id) remains replayable when conversation matches,
         #    and rejects when conversation differs.
-        import hashlib, json
+        import hashlib
+        import json
         legacy_base = {
             "prompt": "Add task Legacy",
             "input_source": "text",

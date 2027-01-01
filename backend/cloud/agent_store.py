@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import secrets
 import sqlite3
 import time
@@ -460,12 +459,20 @@ class AgentStore:
             return reclaimed
 
     # ---------- Events & Outbox ----------
-    def _append_event(self, db: sqlite3.Connection, run_id: str, owner_id: str, event_type: str, payload: dict[str, Any]) -> int:
-        return int(db.execute(
+    def _append_event(
+        self,
+        db: sqlite3.Connection,
+        run_id: str,
+        owner_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> int:
+        row_id = db.execute(
             """INSERT INTO agent_events(run_id, owner_id, event_type, payload_json, created_at)
                VALUES(?,?,?,?,?)""",
             (run_id, owner_id, event_type, _json_dumps(payload), int(time.time())),
-        ).lastrowid)
+        ).lastrowid
+        return int(row_id or 0)
 
     def events_after(self, owner_id: str, run_id: str, cursor: int = 0) -> list[dict[str, Any]]:
         with self.connect() as db:

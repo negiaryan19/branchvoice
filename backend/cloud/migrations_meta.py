@@ -4,6 +4,7 @@ Keep this module free of top-level optional cloud dependencies (such as SQLAlche
 so local SQLite-only environments can import EXPECTED_MIGRATION_HEAD and
 EXPECTED_MIGRATION_LABEL safely.
 """
+
 from __future__ import annotations
 
 from typing import Any

@@ -12,7 +12,6 @@ import os
 import signal
 import socket
 import threading
-import time
 
 from .logging_utils import log_event
 from .postgres_agent_store import PostgresAgentStore

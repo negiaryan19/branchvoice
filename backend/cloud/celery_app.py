@@ -9,7 +9,6 @@ import logging
 import os
 import socket
 import threading
-import time
 from uuid import UUID, uuid4
 
 from celery import Celery, signals

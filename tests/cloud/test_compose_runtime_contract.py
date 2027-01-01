@@ -1,4 +1,5 @@
 """Regression tests for cloud runtime Dockerfile imports and Compose environment merging."""
+
 from __future__ import annotations
 
 import ast
@@ -80,7 +81,9 @@ def _imported_backend_modules(py_file: Path) -> set[str]:
                 # Relative import from backend/cloud/*.py to backend/* (e.g. `from .. import agent_api`)
                 if node.module:
                     top = node.module.split(".")[0]
-                    modules.add(f"backend/{top}.py" if (REPO_ROOT / "backend" / f"{top}.py").exists() else f"backend/{top}")
+                    modules.add(
+                        f"backend/{top}.py" if (REPO_ROOT / "backend" / f"{top}.py").exists() else f"backend/{top}"
+                    )
                 else:
                     for alias in node.names:
                         candidate = REPO_ROOT / "backend" / f"{alias.name}.py"
@@ -121,9 +124,7 @@ def _compose_config(extra_env: dict[str, str]) -> dict:
     if shutil.which("docker") is None:
         pytest.skip("docker CLI is not installed")
     env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("DATABASE_URL", "POSTGRES_", "BRANCHVOICE_", "GROQ_"))
+        k: v for k, v in os.environ.items() if not k.startswith(("DATABASE_URL", "POSTGRES_", "BRANCHVOICE_", "GROQ_"))
     }
     env.update(extra_env)
     proc = subprocess.run(
@@ -196,6 +197,4 @@ def test_compose_fallback_database_url_is_consistent_across_services() -> None:
     expected_url = "postgresql+psycopg://bvuser:bvpass@postgres/bvdb"
     services = config["services"]
     for name in DB_SERVICES:
-        assert services[name]["environment"]["DATABASE_URL"] == expected_url, (
-            f"{name} fallback DATABASE_URL mismatch"
-        )
+        assert services[name]["environment"]["DATABASE_URL"] == expected_url, f"{name} fallback DATABASE_URL mismatch"

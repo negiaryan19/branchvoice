@@ -14,7 +14,7 @@ import anthropic
 import httpx2 as httpx
 from fastapi.testclient import TestClient
 
-from backend import agent_api, storage, task_agent
+from backend import storage
 from backend.cloud.agent_engine import AgentEngine
 from backend.cloud.agent_store import AgentStore, AgentStoreError
 from backend.cloud.logging_utils import log_event, redact_text, redact_value

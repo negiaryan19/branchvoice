@@ -31,6 +31,7 @@ _SECRET_PATTERNS = (
     re.compile(r"(gh[pousr]_[A-Za-z0-9]{16,})"),
     re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE),
     re.compile(r"(postgresql(?:\+psycopg)?://[^:\s]+:)[^@\s]+(@)", re.IGNORECASE),
+    re.compile(r"(rediss?://[^:\s/@]*:)[^@\s]+(@)", re.IGNORECASE),
 )
 
 
