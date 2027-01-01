@@ -106,8 +106,9 @@ def test_hygiene_env_example_and_subdir_action_detection(tmp_path: Path, monkeyp
     fake_secret = "sk-ant-" + "X" * 20
     (tmp_path / ".env.cloud.example").write_text(f"ANTHROPIC_API_KEY={fake_secret}\n", encoding="utf-8")
     (tmp_path / "tests" / "test_phase4_agent.py").parent.mkdir(parents=True, exist_ok=True)
+    allowed_synthetic = "sk-ant-" + "api03-1234567890abcdef"
     (tmp_path / "tests" / "test_phase4_agent.py").write_text(
-        f'ALLOWED = "sk-ant-api03-1234567890abcdef"\nLEAK = "{fake_secret}"\n',
+        f'ALLOWED = "{allowed_synthetic}"\nLEAK = "{fake_secret}"\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(hygiene_check, "REPO_ROOT", tmp_path)

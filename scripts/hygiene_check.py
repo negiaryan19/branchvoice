@@ -26,11 +26,7 @@ UNPINNED_ACTION_RE = re.compile(
 )
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 KNOWN_SYNTHETIC_TOKENS = {
-    "tests/test_phase4_agent.py": ("sk-ant-api03-1234567890abcdef",),
-    "scripts/hygiene_check.py": (
-        "sk-ant-api03-secretvalue1234567890",
-        "gsk_samplefake123456789012",
-    ),
+    "tests/test_phase4_agent.py": ("sk-ant-" + "api03-1234567890abcdef",),
 }
 ALLOWED_SCAN_FILENAMES = {
     "Dockerfile",
@@ -135,8 +131,10 @@ def check_log_redaction() -> list[str]:
     from backend.cloud.logging_utils import redact_text, redact_value
 
     errors: list[str] = []
+    fake_ant = "sk-ant-" + "api03-secretvalue1234567890"
+    fake_groq = "gsk_" + "samplefake123456789012"
     samples = {
-        "api_key": "sk-ant-api03-secretvalue1234567890",
+        "api_key": fake_ant,
         "authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig",
         "database_url": "postgresql+psycopg://admin:supersecret@db:5432/bv",
         "note": "err postgresql+psycopg://admin:leakpass@pg/db and Bearer tok_abc123",
@@ -146,8 +144,8 @@ def check_log_redaction() -> list[str]:
     for secret in ("secretvalue1234567890", "eyJhbGciOiJIUzI1NiJ9", "supersecret", "leakpass", "tok_abc123"):
         if secret in serialized:
             errors.append(f"Log redaction failed to mask sample secret: {secret[:8]}...")
-    raw_msg = redact_text("token gsk_samplefake123456789012")
-    if "gsk_samplefake123456789012" in raw_msg:
+    raw_msg = redact_text(f"token {fake_groq}")
+    if fake_groq in raw_msg:
         errors.append("Log redaction failed to mask Groq-format token")
     for sample in (
         "REDIS_URL=redis://:redispw99@redis:6379/0",
