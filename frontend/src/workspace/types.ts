@@ -195,9 +195,29 @@ export interface AgentToolSpec {
 
 export interface AgentStatusResponse {
   backend: string
+  execution_mode?: 'inline' | 'celery' | string
+  execution_ready?: boolean
   postgres_migration: string
   cloud_stack: string
   cloud_reasons?: string[]
+  dependencies?: {
+    liveness?: string
+    status?: string
+    execution_ready?: boolean
+    workers?: {
+      celery_online: number
+      dispatcher_online: number
+      supervisor_online: number
+      worker_task_registered: boolean
+    }
+    outbox?: {
+      pending: number
+      claimed: number
+      delivered: number
+      failed: number
+      oldest_pending_age_s: number
+    } | null
+  }
   anthropic_key_configured: boolean
   tools: AgentToolSpec[]
 }

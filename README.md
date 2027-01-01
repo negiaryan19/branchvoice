@@ -246,3 +246,32 @@ button or press **Option+Space** to start and stop recording. The returned text
 is inserted into the editable intent field. The shortcut works while the
 BranchVoice page is open and focused. A system-wide Fn shortcut requires the
 native desktop helper and macOS Accessibility permission.
+
+## Phase 4.2B Durable Agent Stack (Zero-Cost Local Demo)
+
+Run PostgreSQL, Redis, Alembic migrations, `agent-api`, the transactional outbox
+`dispatcher`, recovery `supervisor`, and the Celery `worker` locally with **no paid
+API keys** (`router_mode=rules`). Copy `.env.cloud.example` to `.env` if you want
+to customize ports or credentials:
+
+```bash
+cp .env.cloud.example .env
+# Edit POSTGRES_PASSWORD in .env for your local environment
+docker compose up --build -d postgres redis migrate agent-api dispatcher supervisor worker
+curl --fail http://127.0.0.1:8801/api/agent/ready
+```
+
+Endpoints exposed on `http://127.0.0.1:8801`:
+- `GET /api/agent/health` — live liveness, migration head (`0008`), Redis ping, worker heartbeats, and outbox backlog.
+- `GET /api/agent/ready` — returns `200` only when PostgreSQL, migration `0008`, Redis, a Celery worker with `branchvoice.agent.execute_run`, and the dispatcher are all healthy (`503` otherwise).
+- `POST /api/agent/runs` — returns `202` in `BRANCHVOICE_AGENT_EXECUTION_MODE=celery` after committing the run and outbox intent atomically.
+- `GET /api/agent/runs/{id}/checkpoints`, `GET /api/agent/runs/{id}/receipts`, `POST /api/agent/runs/{id}/retry`, `GET /api/agent/approvals/pending`, `GET /api/agent/outbox/failed`.
+
+Shut down gracefully with `docker compose down` (volumes `pgdata` and `redisdata` preserve state).
+To run the real PG + Redis + Celery E2E test suite against disposable Docker containers:
+
+```bash
+DATABASE_URL=postgresql+psycopg://bvtest:bvtest@127.0.0.1:55441/bvtest \
+REDIS_URL=redis://127.0.0.1:56381/0 \
+python -m pytest -v tests/cloud/test_postgres_agent_store.py tests/cloud/test_durable_celery_e2e.py
+```

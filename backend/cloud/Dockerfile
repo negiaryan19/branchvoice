@@ -5,6 +5,7 @@ COPY backend/cloud/requirements.txt backend/cloud/requirements.txt
 RUN pip install --no-cache-dir -r backend/cloud/requirements.txt
 COPY backend/__init__.py backend/__init__.py
 COPY backend/checks.py backend/checks.py
+COPY backend/agent_api.py backend/agent_api.py
 COPY backend/repository.py backend/repository.py
 COPY backend/storage.py backend/storage.py
 COPY backend/cloud backend/cloud

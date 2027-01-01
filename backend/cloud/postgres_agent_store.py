@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import random
 import secrets
 import time
 import uuid
@@ -251,36 +253,43 @@ class PostgresAgentStore:
             raise AgentStoreError("Worker lease has expired.", 409)
 
     def _format_run(self, row: Any) -> dict[str, Any]:
+        rm = dict(row)
         return {
-            "id": _uuid_str(row["id"]),
-            "owner_id": _uuid_str(row["owner_id"]),
-            "conversation_id": _uuid_str(row["conversation_id"]) or None,
-            "workflow_version": row["workflow_version"],
-            "idempotency_key": row["idempotency_key"],
-            "prompt": row["prompt"],
-            "input_source": row["input_source"],
-            "speech_provenance": row["speech_provenance"],
-            "router_mode": row["router_mode"],
-            "status": row["status"],
-            "state_version": int(row["state_version"]),
-            "transition_reason": row["transition_reason"],
-            "attempt_count": int(row["attempt_count"]),
-            "retry_at": int(row["retry_at"]) if row["retry_at"] is not None else None,
-            "budget_cap_usd": micros_to_usd(_decimal_to_micros(row["budget_cap_usd"])),
-            "reserved_usd": micros_to_usd(_decimal_to_micros(row["reserved_usd"])),
-            "settled_usd": micros_to_usd(_decimal_to_micros(row["settled_usd"])),
-            "infra_cost_usd": micros_to_usd(_decimal_to_micros(row["infra_cost_usd"])),
-            "input_tokens": int(row["input_tokens"]),
-            "output_tokens": int(row["output_tokens"]),
-            "max_steps": int(row["max_steps"]),
-            "steps_completed": int(row["steps_completed"]),
-            "pause_requested": bool(row["pause_requested"]),
-            "cancel_requested": bool(row["cancel_requested"]),
-            "lease_owner": row["lease_owner"],
-            "summary": row["summary"],
-            "error": row["error"],
-            "created_at": int(row["created_at"]),
-            "updated_at": int(row["updated_at"]),
+            "id": _uuid_str(rm["id"]),
+            "owner_id": _uuid_str(rm["owner_id"]),
+            "conversation_id": _uuid_str(rm["conversation_id"]) or None,
+            "workflow_version": rm["workflow_version"],
+            "idempotency_key": rm["idempotency_key"],
+            "prompt": rm["prompt"],
+            "input_source": rm["input_source"],
+            "speech_provenance": rm["speech_provenance"],
+            "router_mode": rm["router_mode"],
+            "status": rm["status"],
+            "state_version": int(rm["state_version"]),
+            "transition_reason": rm["transition_reason"],
+            "attempt_count": int(rm["attempt_count"]),
+            "max_attempts": int(rm["max_attempts"]) if rm.get("max_attempts") is not None else 3,
+            "retry_at": int(rm["retry_at"]) if rm["retry_at"] is not None else None,
+            "deadline_at": int(rm["deadline_at"]) if rm.get("deadline_at") is not None else None,
+            "budget_cap_usd": micros_to_usd(_decimal_to_micros(rm["budget_cap_usd"])),
+            "reserved_usd": micros_to_usd(_decimal_to_micros(rm["reserved_usd"])),
+            "settled_usd": micros_to_usd(_decimal_to_micros(rm["settled_usd"])),
+            "infra_cost_usd": micros_to_usd(_decimal_to_micros(rm["infra_cost_usd"])),
+            "input_tokens": int(rm["input_tokens"]),
+            "output_tokens": int(rm["output_tokens"]),
+            "max_steps": int(rm["max_steps"]),
+            "steps_completed": int(rm["steps_completed"]),
+            "tool_calls_used": int(rm["tool_calls_used"]) if rm.get("tool_calls_used") is not None else 0,
+            "max_tool_calls": int(rm["max_tool_calls"]) if rm.get("max_tool_calls") is not None else 20,
+            "model_calls_used": int(rm["model_calls_used"]) if rm.get("model_calls_used") is not None else 0,
+            "max_model_calls": int(rm["max_model_calls"]) if rm.get("max_model_calls") is not None else 5,
+            "pause_requested": bool(rm["pause_requested"]),
+            "cancel_requested": bool(rm["cancel_requested"]),
+            "lease_owner": rm["lease_owner"],
+            "summary": rm["summary"],
+            "error": rm["error"],
+            "created_at": int(rm["created_at"]),
+            "updated_at": int(rm["updated_at"]),
         }
 
     def _format_step(self, s: Any) -> dict[str, Any]:
@@ -623,14 +632,14 @@ class PostgresAgentStore:
                     text("""UPDATE agent_approvals
                             SET decision = 'RESTART', decided_at = :ts,
                                 decision_reason = 'revoked_on_server_restart'
-                            WHERE token = :tok"""),
-                    {"ts": now, "tok": row["token"]},
+                            WHERE token = :tok AND owner_id = :oid AND run_id = :rid"""),
+                    {"ts": now, "tok": row["token"], "oid": row["owner_id"], "rid": row["run_id"]},
                 )
                 conn.execute(
                     text("""UPDATE agent_steps
                             SET status = 'FAILED', error = 'Approval revoked on server restart.', updated_at = :ts
-                            WHERE id = :sid"""),
-                    {"ts": now, "sid": row["step_id"]},
+                            WHERE id = :sid AND owner_id = :oid AND run_id = :rid"""),
+                    {"ts": now, "sid": row["step_id"], "oid": row["owner_id"], "rid": row["run_id"]},
                 )
                 if run and run["status"] in ("AWAITING_APPROVAL", "PAUSED"):
                     conn.execute(
@@ -641,8 +650,8 @@ class PostgresAgentStore:
                                     lease_expires_at = NULL,
                                     error = 'Pending approval was revoked on server restart. Start a new run to approve again.',
                                     updated_at = :ts
-                                WHERE id = :rid"""),
-                        {"ts": now, "rid": row["run_id"]},
+                                WHERE id = :rid AND owner_id = :oid"""),
+                        {"ts": now, "rid": row["run_id"], "oid": row["owner_id"]},
                     )
                     self._append_event(conn, _uuid_str(row["run_id"]), _uuid_str(row["owner_id"]), "FAILED", {"reason": "approval_revoked_on_restart"})
                     self._record_audit(
@@ -668,16 +677,16 @@ class PostgresAgentStore:
                             SET status = 'UNKNOWN_OUTCOME',
                                 detail = 'Process restarted after dispatch; reconcile before retry.',
                                 updated_at = :ts
-                            WHERE id = :iid"""),
-                    {"ts": now, "iid": intent["id"]},
+                            WHERE id = :iid AND owner_id = :oid AND run_id = :rid"""),
+                    {"ts": now, "iid": intent["id"], "oid": intent["owner_id"], "rid": intent["run_id"]},
                 )
                 conn.execute(
                     text("""UPDATE agent_steps
                             SET status = 'RECONCILING',
                                 error = 'Restarted after external dispatch; outcome unknown.',
                                 updated_at = :ts
-                            WHERE id = :sid"""),
-                    {"ts": now, "sid": intent["step_id"]},
+                            WHERE id = :sid AND owner_id = :oid AND run_id = :rid"""),
+                    {"ts": now, "sid": intent["step_id"], "oid": intent["owner_id"], "rid": intent["run_id"]},
                 )
                 if run:
                     conn.execute(
@@ -687,8 +696,8 @@ class PostgresAgentStore:
                                     lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
                                     error = 'External write outcome unknown after restart. Reconcile before retrying.',
                                     updated_at = :ts
-                                WHERE id = :rid"""),
-                        {"ts": now, "rid": intent["run_id"]},
+                                WHERE id = :rid AND owner_id = :oid"""),
+                        {"ts": now, "rid": intent["run_id"], "oid": intent["owner_id"]},
                     )
                     self._append_event(
                         conn,
@@ -720,13 +729,13 @@ class PostgresAgentStore:
             ).rowcount
             return {"revoked_approvals": len(pending), "interrupted_runs": int(interrupted), "requeued_outbox": int(requeued)}
 
-    def reclaim_expired_leases(self, now: int | None = None) -> list[str]:
+    def reclaim_expired_leases(self, now: int | None = None, *, reclaim_outbox: bool = True) -> list[str]:
         cutoff = int(time.time()) if now is None else now
         reclaimed: list[str] = []
         with self.engine.begin() as conn:
             stale = conn.execute(
                 text("""SELECT id, owner_id, status FROM agent_runs
-                        WHERE status IN ('RUNNING', 'PLANNING')
+                        WHERE status IN ('RUNNING', 'PLANNING', 'CANCELLATION_REQUESTED')
                           AND lease_expires_at IS NOT NULL
                           AND lease_expires_at <= :cutoff
                         FOR UPDATE SKIP LOCKED"""),
@@ -746,8 +755,8 @@ class PostgresAgentStore:
                                 SET status = 'UNKNOWN_OUTCOME',
                                     detail = 'External dispatch lease expired; reconcile before retry.',
                                     updated_at = :cutoff
-                                WHERE id = :iid"""),
-                        {"cutoff": cutoff, "iid": dispatched_intent["id"]},
+                                WHERE id = :iid AND owner_id = :oid AND run_id = :rid"""),
+                        {"cutoff": cutoff, "iid": dispatched_intent["id"], "oid": oid, "rid": rid},
                     )
                     conn.execute(
                         text("""UPDATE agent_steps
@@ -779,6 +788,24 @@ class PostgresAgentStore:
                     )
                     reclaimed.append(rid)
                     continue
+                if row["status"] == "CANCELLATION_REQUESTED":
+                    conn.execute(
+                        text("""UPDATE agent_runs
+                                SET status = 'CANCELLED', state_version = state_version + 1,
+                                    transition_reason = 'cancellation_lease_expired',
+                                    lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                                    summary = 'Cancelled after active worker lease expired.',
+                                    updated_at = :cutoff
+                                WHERE id = :rid AND owner_id = :oid"""),
+                        {"cutoff": cutoff, "rid": rid, "oid": oid},
+                    )
+                    self._append_event(conn, rid, oid, "CANCELLED", {"reason": "cancellation_lease_expired"})
+                    self._record_audit(
+                        conn, owner_id=oid, run_id=rid, actor_type="system",
+                        action="cancellation_lease_expired", from_state="CANCELLATION_REQUESTED", to_state="CANCELLED",
+                    )
+                    reclaimed.append(rid)
+                    continue
                 conn.execute(
                     text("""UPDATE agent_runs
                             SET status = 'INTERRUPTED', state_version = state_version + 1,
@@ -801,12 +828,22 @@ class PostgresAgentStore:
                     reason="worker_lease_expired",
                 )
                 reclaimed.append(rid)
-            conn.execute(
-                text("""UPDATE agent_outbox
-                        SET status = 'PENDING', worker_id = NULL, lease_expires_at = NULL, updated_at = :cutoff
-                        WHERE status = 'CLAIMED' AND lease_expires_at IS NOT NULL AND lease_expires_at <= :cutoff"""),
-                {"cutoff": cutoff},
-            )
+            if reclaim_outbox:
+                conn.execute(
+                    text("""UPDATE agent_outbox
+                            SET status = 'FAILED', last_error = 'dispatch_claim_expired',
+                                lease_expires_at = NULL, updated_at = :cutoff
+                            WHERE status = 'CLAIMED' AND lease_expires_at IS NOT NULL
+                              AND lease_expires_at <= :cutoff AND attempts >= max_attempts"""),
+                    {"cutoff": cutoff},
+                )
+                conn.execute(
+                    text("""UPDATE agent_outbox
+                            SET status = 'PENDING', worker_id = NULL, lease_expires_at = NULL, updated_at = :cutoff
+                            WHERE status = 'CLAIMED' AND lease_expires_at IS NOT NULL
+                              AND lease_expires_at <= :cutoff AND attempts < max_attempts"""),
+                    {"cutoff": cutoff},
+                )
         return reclaimed
 
     # ---------- Events & Outbox ----------
@@ -837,8 +874,11 @@ class PostgresAgentStore:
         with self.engine.begin() as conn:
             row = conn.execute(
                 text("""SELECT * FROM agent_outbox
-                        WHERE (status = 'PENDING' AND (next_attempt_at IS NULL OR next_attempt_at <= :now))
-                           OR (status = 'CLAIMED' AND lease_expires_at IS NOT NULL AND lease_expires_at <= :now)
+                        WHERE attempts < max_attempts
+                          AND (
+                              (status = 'PENDING' AND (next_attempt_at IS NULL OR next_attempt_at <= :now))
+                              OR (status = 'CLAIMED' AND lease_expires_at IS NOT NULL AND lease_expires_at <= :now)
+                          )
                         ORDER BY id ASC
                         LIMIT 1
                         FOR UPDATE SKIP LOCKED"""),
@@ -861,17 +901,597 @@ class PostgresAgentStore:
             "payload_json": _json_dumps(_parse_json(updated["payload_json"], {})),
         }
 
+    def enqueue_outbox(
+        self,
+        conn: Connection,
+        *,
+        owner_id: str,
+        run_id: str,
+        topic: str,
+        idempotency_key: str,
+        payload: dict[str, Any] | None = None,
+        max_attempts: int = 5,
+        next_attempt_at: int | None = None,
+    ) -> None:
+        """Persist a minimal outbox dispatch intent inside the caller's DB transaction."""
+        now = int(time.time())
+        conn.execute(
+            text("""INSERT INTO agent_outbox(
+                        run_id, owner_id, topic, payload_json, status,
+                        idempotency_key, max_attempts, next_attempt_at, created_at, updated_at
+                    ) VALUES (
+                        :rid, :oid, :topic, CAST(:payload AS jsonb), 'PENDING',
+                        :ikey, :max_att, :next_at, :now, :now
+                    ) ON CONFLICT (idempotency_key) DO NOTHING"""),
+            {
+                "rid": _validate_uuid(run_id, "run_id"),
+                "oid": _validate_uuid(owner_id, "owner_id"),
+                "topic": topic,
+                "payload": _json_dumps(payload or {}),
+                "ikey": idempotency_key,
+                "max_att": max(1, int(max_attempts)),
+                "next_at": next_attempt_at,
+                "now": now,
+            },
+        )
+
+    def mark_outbox_published(self, outbox_id: int, worker_id: str) -> bool:
+        now = int(time.time())
+        with self.engine.begin() as conn:
+            updated = conn.execute(
+                text("""UPDATE agent_outbox
+                        SET status = 'DELIVERED', published_at = :now,
+                            lease_expires_at = NULL, last_error = '', updated_at = :now
+                        WHERE id = :oid AND status = 'CLAIMED' AND worker_id = :wid"""),
+                {"now": now, "oid": int(outbox_id), "wid": worker_id},
+            ).rowcount
+        return updated == 1
+
+    def fail_outbox_attempt(
+        self,
+        outbox_id: int,
+        worker_id: str,
+        error: str,
+        *,
+        base_backoff_seconds: int = 2,
+        max_backoff_seconds: int = 60,
+    ) -> str:
+        now = int(time.time())
+        truncated = (error or "dispatch_failed")[:500]
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                text("""SELECT id, attempts, max_attempts FROM agent_outbox
+                        WHERE id = :oid AND status = 'CLAIMED' AND worker_id = :wid
+                        FOR UPDATE"""),
+                {"oid": int(outbox_id), "wid": worker_id},
+            ).mappings().first()
+            if not row:
+                return "IGNORED"
+            attempts = int(row["attempts"])
+            max_att = int(row["max_attempts"])
+            if attempts >= max_att:
+                conn.execute(
+                    text("""UPDATE agent_outbox
+                            SET status = 'FAILED', last_error = :err,
+                                lease_expires_at = NULL, updated_at = :now
+                            WHERE id = :oid"""),
+                    {"err": truncated, "now": now, "oid": int(outbox_id)},
+                )
+                return "FAILED"
+            delay = min(max_backoff_seconds, base_backoff_seconds * (2 ** max(0, attempts - 1)))
+            jitter = random.randint(0, max(1, delay // 4))
+            conn.execute(
+                text("""UPDATE agent_outbox
+                        SET status = 'PENDING', worker_id = NULL, lease_expires_at = NULL,
+                            last_error = :err, next_attempt_at = :next_at, updated_at = :now
+                        WHERE id = :oid"""),
+                {"err": truncated, "next_at": now + delay + jitter, "now": now, "oid": int(outbox_id)},
+            )
+            return "RETRY_SCHEDULED"
+
+    def outbox_backlog_stats(self) -> dict[str, Any]:
+        now = int(time.time())
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                text("""SELECT status, COUNT(*) AS cnt, MIN(created_at) AS oldest
+                        FROM agent_outbox GROUP BY status""")
+            ).mappings().all()
+        counts = {"PENDING": 0, "CLAIMED": 0, "DELIVERED": 0, "FAILED": 0}
+        oldest_pending: int | None = None
+        for r in rows:
+            st = str(r["status"])
+            counts[st] = int(r["cnt"])
+            if st == "PENDING" and r["oldest"] is not None:
+                oldest_pending = int(r["oldest"])
+        return {
+            "pending": counts["PENDING"],
+            "claimed": counts["CLAIMED"],
+            "delivered": counts["DELIVERED"],
+            "failed": counts["FAILED"],
+            "oldest_pending_age_s": max(0, now - oldest_pending) if oldest_pending is not None else 0,
+        }
+
+    def list_failed_outbox(self, owner_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        with self.engine.connect() as conn:
+            if owner_id is not None:
+                oid = _validate_uuid(owner_id, "owner_id")
+                rows = conn.execute(
+                    text("""SELECT id, run_id, owner_id, topic, status, attempts, max_attempts,
+                                   last_error, idempotency_key, created_at, updated_at
+                            FROM agent_outbox
+                            WHERE status = 'FAILED' AND owner_id = :oid
+                            ORDER BY updated_at DESC, id DESC LIMIT :lim"""),
+                    {"oid": oid, "lim": max(1, min(200, int(limit)))},
+                ).mappings().all()
+            else:
+                rows = conn.execute(
+                    text("""SELECT id, run_id, owner_id, topic, status, attempts, max_attempts,
+                                   last_error, idempotency_key, created_at, updated_at
+                            FROM agent_outbox
+                            WHERE status = 'FAILED'
+                            ORDER BY updated_at DESC, id DESC LIMIT :lim"""),
+                    {"lim": max(1, min(200, int(limit)))},
+                ).mappings().all()
+        return [
+            {
+                "id": int(r["id"]),
+                "run_id": _uuid_str(r["run_id"]),
+                "owner_id": _uuid_str(r["owner_id"]),
+                "topic": r["topic"],
+                "status": r["status"],
+                "attempts": int(r["attempts"]),
+                "max_attempts": int(r["max_attempts"]),
+                "last_error": r["last_error"],
+                "idempotency_key": r["idempotency_key"],
+                "created_at": int(r["created_at"]),
+                "updated_at": int(r["updated_at"]),
+            }
+            for r in rows
+        ]
+
+    def requeue_failed_outbox(self, outbox_id: int, owner_id: str | None = None) -> bool:
+        now = int(time.time())
+        with self.engine.begin() as conn:
+            if owner_id is not None:
+                oid = _validate_uuid(owner_id, "owner_id")
+                updated = conn.execute(
+                    text("""UPDATE agent_outbox
+                            SET status = 'PENDING', attempts = 0, worker_id = NULL,
+                                lease_expires_at = NULL, next_attempt_at = :now,
+                                last_error = '', updated_at = :now
+                            WHERE id = :id AND owner_id = :oid AND status = 'FAILED'"""),
+                    {"id": int(outbox_id), "oid": oid, "now": now},
+                ).rowcount
+            else:
+                updated = conn.execute(
+                    text("""UPDATE agent_outbox
+                            SET status = 'PENDING', attempts = 0, worker_id = NULL,
+                                lease_expires_at = NULL, next_attempt_at = :now,
+                                last_error = '', updated_at = :now
+                            WHERE id = :id AND status = 'FAILED'"""),
+                    {"id": int(outbox_id), "now": now},
+                ).rowcount
+        return updated == 1
+
     def complete_outbox(self, outbox_id: int, status: str = "DELIVERED") -> None:
+        now = int(time.time())
         with self.engine.begin() as conn:
             conn.execute(
                 text("""UPDATE agent_outbox
-                        SET status = :st, lease_expires_at = NULL, updated_at = :now
+                        SET status = :st,
+                            published_at = CASE WHEN :st = 'DELIVERED' THEN :now ELSE published_at END,
+                            lease_expires_at = NULL,
+                            updated_at = :now
                         WHERE id = :oid"""),
-                {"st": status, "now": int(time.time()), "oid": outbox_id},
+                {"st": status, "now": now, "oid": outbox_id},
             )
 
+    # ---------- Worker Heartbeats & Lease Renewal ----------
+    def record_worker_heartbeat(
+        self,
+        worker_id: str,
+        kind: str,
+        *,
+        status: str = "ONLINE",
+        registered_tasks: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        now = int(time.time())
+        with self.engine.begin() as conn:
+            conn.execute(
+                text("""INSERT INTO worker_heartbeats(
+                            worker_id, kind, status, registered_tasks_json,
+                            last_heartbeat_at, started_at, metadata_json
+                        ) VALUES (
+                            :wid, :kind, :status, CAST(:tasks AS jsonb),
+                            :now, :now, CAST(:meta AS jsonb)
+                        ) ON CONFLICT (worker_id) DO UPDATE SET
+                            kind = EXCLUDED.kind,
+                            status = EXCLUDED.status,
+                            registered_tasks_json = EXCLUDED.registered_tasks_json,
+                            last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+                            metadata_json = EXCLUDED.metadata_json"""),
+                {
+                    "wid": worker_id[:128],
+                    "kind": kind,
+                    "status": status,
+                    "tasks": _json_dumps(registered_tasks or []),
+                    "now": now,
+                    "meta": _json_dumps(metadata or {}),
+                },
+            )
+
+    def list_worker_heartbeats(self, max_age_seconds: int = 30) -> list[dict[str, Any]]:
+        now = int(time.time())
+        cutoff = now - max(1, int(max_age_seconds))
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                text("""SELECT worker_id, kind, status, registered_tasks_json,
+                               last_heartbeat_at, started_at, metadata_json
+                        FROM worker_heartbeats
+                        ORDER BY kind ASC, last_heartbeat_at DESC""")
+            ).mappings().all()
+        return [
+            {
+                "worker_id": r["worker_id"],
+                "kind": r["kind"],
+                "status": r["status"],
+                "alive": r["status"] == "ONLINE" and int(r["last_heartbeat_at"]) >= cutoff,
+                "registered_tasks": _parse_json(r["registered_tasks_json"], []),
+                "last_heartbeat_at": int(r["last_heartbeat_at"]),
+                "age_seconds": max(0, now - int(r["last_heartbeat_at"])),
+                "started_at": int(r["started_at"]),
+                "metadata": _parse_json(r["metadata_json"], {}),
+            }
+            for r in rows
+        ]
+
+    def renew_run_lease(
+        self,
+        owner_id: str,
+        run_id: str,
+        lease_token: str,
+        lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    ) -> bool:
+        now = int(time.time())
+        with self.engine.begin() as conn:
+            run = self._lock_run(conn, owner_id, run_id)
+            if not run:
+                return False
+            if run["status"] not in ("PLANNING", "RUNNING"):
+                return False
+            if run["lease_token"] != lease_token:
+                return False
+            if run["lease_expires_at"] is None or int(run["lease_expires_at"]) <= now:
+                return False
+            conn.execute(
+                text("""UPDATE agent_runs
+                        SET lease_expires_at = :exp, updated_at = :now
+                        WHERE id = :rid AND owner_id = :oid AND lease_token = :tok"""),
+                {"exp": now + max(5, int(lease_seconds)), "now": now, "rid": _uuid_str(run["id"]), "oid": _uuid_str(run["owner_id"]), "tok": lease_token},
+            )
+            return True
+
+    def schedule_retry_tx(
+        self,
+        owner_id: str,
+        run_id: str,
+        error: str,
+        *,
+        lease_token: str | None = None,
+        classification: str = "TRANSIENT",
+        delay_seconds: int | None = None,
+        step_id: str | None = None,
+        error_type: str = "TransientError",
+    ) -> str:
+        """Persist bounded exponential-backoff retry in PostgreSQL so Redis loss cannot erase it."""
+        now = int(time.time())
+        with self.engine.begin() as conn:
+            run = self._lock_run(conn, owner_id, run_id)
+            if not run:
+                raise AgentStoreError("Run not found.", 404)
+            self._assert_lease(run, lease_token)
+            rid, oid = _uuid_str(run["id"]), _uuid_str(run["owner_id"])
+            if run["status"] in TERMINAL_RUN_STATES or run["status"] == "RECONCILING":
+                return str(run["status"])
+            if run["cancel_requested"]:
+                conn.execute(
+                    text("""UPDATE agent_runs
+                            SET status = 'CANCELLED', state_version = state_version + 1,
+                                transition_reason = 'cancel_requested',
+                                lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                                updated_at = :now
+                            WHERE id = :rid AND owner_id = :oid"""),
+                    {"now": now, "rid": rid, "oid": oid},
+                )
+                return "CANCELLED"
+            deadline = int(run["deadline_at"]) if dict(run).get("deadline_at") is not None else None
+            if deadline is not None and deadline <= now:
+                conn.execute(
+                    text("""UPDATE agent_runs
+                            SET status = 'TIMED_OUT', state_version = state_version + 1,
+                                transition_reason = 'deadline_exceeded', error = :err,
+                                lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                                updated_at = :now
+                            WHERE id = :rid AND owner_id = :oid"""),
+                    {"err": f"Deadline exceeded: {error}", "now": now, "rid": rid, "oid": oid},
+                )
+                self._record_error(conn, owner_id=oid, run_id=rid, step_id=step_id, error_type=error_type, classification="TIMEOUT", message=error)
+                self._append_event(conn, rid, oid, "TIMED_OUT", {"error": error})
+                return "TIMED_OUT"
+            attempts = int(run["attempt_count"])
+            max_att = int(dict(run).get("max_attempts") or 3)
+            if attempts >= max_att:
+                conn.execute(
+                    text("""UPDATE agent_runs
+                            SET status = 'FAILED', state_version = state_version + 1,
+                                transition_reason = 'retries_exhausted', error = :err,
+                                lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                                updated_at = :now
+                            WHERE id = :rid AND owner_id = :oid"""),
+                    {"err": f"Retries exhausted ({attempts}/{max_att}): {error}", "now": now, "rid": rid, "oid": oid},
+                )
+                self._record_error(conn, owner_id=oid, run_id=rid, step_id=step_id, error_type=error_type, classification=classification, message=error)
+                self._append_event(conn, rid, oid, "FAILED", {"error": error, "attempts": attempts})
+                return "FAILED"
+            if delay_seconds is None:
+                base = min(60, 2 ** max(1, attempts))
+                delay = base + random.randint(0, max(1, base // 4))
+            else:
+                delay = max(0, int(delay_seconds))
+            retry_at = now + delay
+            if deadline is not None and retry_at > deadline:
+                conn.execute(
+                    text("""UPDATE agent_runs
+                            SET status = 'TIMED_OUT', state_version = state_version + 1,
+                                transition_reason = 'retry_past_deadline', error = :err,
+                                lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                                updated_at = :now
+                            WHERE id = :rid AND owner_id = :oid"""),
+                    {"err": f"Next retry exceeds deadline: {error}", "now": now, "rid": rid, "oid": oid},
+                )
+                self._record_error(conn, owner_id=oid, run_id=rid, step_id=step_id, error_type=error_type, classification="TIMEOUT", message=error)
+                self._append_event(conn, rid, oid, "TIMED_OUT", {"error": error})
+                return "TIMED_OUT"
+            conn.execute(
+                text("""UPDATE agent_runs
+                        SET status = 'RETRY_SCHEDULED', state_version = state_version + 1,
+                            transition_reason = 'transient_retry_scheduled',
+                            retry_at = :retry_at, error = :err,
+                            lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                            updated_at = :now
+                        WHERE id = :rid AND owner_id = :oid"""),
+                {"retry_at": retry_at, "err": error[:500], "now": now, "rid": rid, "oid": oid},
+            )
+            self._record_error(conn, owner_id=oid, run_id=rid, step_id=step_id, error_type=error_type, classification=classification, message=error)
+            self._append_event(conn, rid, oid, "RETRY_SCHEDULED", {"retry_at": retry_at, "attempt": attempts, "max_attempts": max_att})
+            self._record_audit(
+                conn, owner_id=oid, run_id=rid, step_id=step_id, actor_type="worker",
+                action="retry_scheduled", from_state=run["status"], to_state="RETRY_SCHEDULED",
+                reason=error[:200], metadata={"retry_at": retry_at, "attempt": attempts},
+            )
+            return "RETRY_SCHEDULED"
+
+    def run_recovery_sweep(self, now: int | None = None, *, stranded_queued_after_seconds: int = 30, unsettled_after_seconds: int = 120) -> dict[str, Any]:
+        """Idempotent, multi-instance-safe infrastructure recovery sweep."""
+        cutoff = int(time.time()) if now is None else int(now)
+        reclaimed_leases = self.reclaim_expired_leases(cutoff, reclaim_outbox=False)
+        expired_approvals = 0
+        timed_out_runs = 0
+        due_retries = 0
+        stranded_queued = 0
+        expired_outbox = 0
+        unknown_outcomes = 0
+        unsettled_reservations = 0
+
+        with self.engine.begin() as conn:
+            # 1. Reclaim expired outbox claims (or fail if attempts exhausted).
+            expired_outbox_rows = conn.execute(
+                text("""SELECT id, attempts, max_attempts FROM agent_outbox
+                        WHERE status = 'CLAIMED'
+                          AND lease_expires_at IS NOT NULL
+                          AND lease_expires_at <= :cutoff
+                        FOR UPDATE SKIP LOCKED"""),
+                {"cutoff": cutoff},
+            ).mappings().all()
+            for ob in expired_outbox_rows:
+                if int(ob["attempts"]) >= int(ob["max_attempts"]):
+                    conn.execute(
+                        text("""UPDATE agent_outbox
+                                SET status = 'FAILED', last_error = 'dispatch_claim_expired',
+                                    lease_expires_at = NULL, updated_at = :cutoff
+                                WHERE id = :id"""),
+                        {"cutoff": cutoff, "id": ob["id"]},
+                    )
+                else:
+                    conn.execute(
+                        text("""UPDATE agent_outbox
+                                SET status = 'PENDING', worker_id = NULL,
+                                    lease_expires_at = NULL, updated_at = :cutoff
+                                WHERE id = :id"""),
+                        {"cutoff": cutoff, "id": ob["id"]},
+                    )
+                expired_outbox += 1
+
+            # 2. Expire overdue PENDING approvals atomically (lock run BEFORE approval to avoid deadlock).
+            overdue_candidates = conn.execute(
+                text("""SELECT token, run_id, owner_id FROM agent_approvals
+                        WHERE decision = 'PENDING' AND expires_at <= :cutoff"""),
+                {"cutoff": cutoff},
+            ).mappings().all()
+            for cand in overdue_candidates:
+                rid, oid = _uuid_str(cand["run_id"]), _uuid_str(cand["owner_id"])
+                run = self._lock_run(conn, oid, rid)
+                if not run:
+                    continue
+                ap = conn.execute(
+                    text("""SELECT token, step_id FROM agent_approvals
+                            WHERE token = :tok AND owner_id = :oid AND run_id = :rid
+                              AND decision = 'PENDING' AND expires_at <= :cutoff
+                            FOR UPDATE SKIP LOCKED"""),
+                    {"tok": cand["token"], "oid": oid, "rid": rid, "cutoff": cutoff},
+                ).mappings().first()
+                if not ap:
+                    continue
+                conn.execute(
+                    text("""UPDATE agent_approvals
+                            SET decision = 'EXPIRED', decided_at = :cutoff, decision_reason = 'ttl_expired'
+                            WHERE token = :tok AND owner_id = :oid AND run_id = :rid"""),
+                    {"cutoff": cutoff, "tok": ap["token"], "oid": oid, "rid": rid},
+                )
+                conn.execute(
+                    text("""UPDATE agent_steps
+                            SET status = 'FAILED', error = 'Approval expired.', updated_at = :cutoff
+                            WHERE id = :sid AND owner_id = :oid AND run_id = :rid"""),
+                    {"cutoff": cutoff, "sid": ap["step_id"], "oid": oid, "rid": rid},
+                )
+                if run["status"] not in TERMINAL_RUN_STATES:
+                    conn.execute(
+                        text("""UPDATE agent_runs
+                                SET status = 'FAILED', state_version = state_version + 1,
+                                    transition_reason = 'approval_expired', error = 'Approval expired.',
+                                    lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                                    updated_at = :cutoff
+                                WHERE id = :rid AND owner_id = :oid"""),
+                        {"cutoff": cutoff, "rid": rid, "oid": oid},
+                    )
+                    self._append_event(conn, rid, oid, "FAILED", {"reason": "approval_expired"})
+                expired_approvals += 1
+
+            # 3. Enforce run deadlines (never clobbering RECONCILING external writes).
+            overdue_runs = conn.execute(
+                text("""SELECT id, owner_id, status FROM agent_runs
+                        WHERE deadline_at IS NOT NULL
+                          AND deadline_at <= :cutoff
+                          AND status IN ('QUEUED','PLANNING','RUNNING','PAUSED','AWAITING_APPROVAL','RETRY_SCHEDULED','INTERRUPTED','CANCELLATION_REQUESTED')
+                        FOR UPDATE SKIP LOCKED"""),
+                {"cutoff": cutoff},
+            ).mappings().all()
+            for row in overdue_runs:
+                rid, oid = _uuid_str(row["id"]), _uuid_str(row["owner_id"])
+                has_dispatched = conn.execute(
+                    text("""SELECT 1 FROM provider_intents
+                            WHERE owner_id = :oid AND run_id = :rid AND status IN ('DISPATCHED','UNKNOWN_OUTCOME')
+                            LIMIT 1"""),
+                    {"oid": oid, "rid": rid},
+                ).first()
+                if has_dispatched is not None:
+                    continue
+                conn.execute(
+                    text("""UPDATE agent_approvals
+                            SET decision = 'EXPIRED', decided_at = :cutoff, decision_reason = 'run_deadline_exceeded'
+                            WHERE owner_id = :oid AND run_id = :rid AND decision = 'PENDING'"""),
+                    {"cutoff": cutoff, "oid": oid, "rid": rid},
+                )
+                conn.execute(
+                    text("""UPDATE agent_steps
+                            SET status = 'FAILED', error = 'Execution exceeded its overall deadline.', updated_at = :cutoff
+                            WHERE owner_id = :oid AND run_id = :rid AND status = 'AWAITING_APPROVAL'"""),
+                    {"cutoff": cutoff, "oid": oid, "rid": rid},
+                )
+                conn.execute(
+                    text("""UPDATE agent_runs
+                            SET status = 'TIMED_OUT', state_version = state_version + 1,
+                                transition_reason = 'deadline_exceeded',
+                                error = 'Execution exceeded its overall deadline.',
+                                lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                                updated_at = :cutoff
+                            WHERE id = :rid AND owner_id = :oid"""),
+                    {"cutoff": cutoff, "rid": rid, "oid": oid},
+                )
+                self._append_event(conn, rid, oid, "TIMED_OUT", {"reason": "deadline_exceeded"})
+                self._record_audit(
+                    conn, owner_id=oid, run_id=rid, actor_type="system",
+                    action="deadline_exceeded", from_state=row["status"], to_state="TIMED_OUT",
+                )
+                timed_out_runs += 1
+
+            # 4. Promote due RETRY_SCHEDULED runs into QUEUED + durable outbox atomically.
+            retry_rows = conn.execute(
+                text("""SELECT id, owner_id, attempt_count, state_version FROM agent_runs
+                        WHERE status = 'RETRY_SCHEDULED'
+                          AND retry_at IS NOT NULL
+                          AND retry_at <= :cutoff
+                        FOR UPDATE SKIP LOCKED"""),
+                {"cutoff": cutoff},
+            ).mappings().all()
+            for row in retry_rows:
+                rid, oid = _uuid_str(row["id"]), _uuid_str(row["owner_id"])
+                new_ver = int(row["state_version"]) + 1
+                conn.execute(
+                    text("""UPDATE agent_runs
+                            SET status = 'QUEUED', retry_at = NULL, state_version = :ver,
+                                transition_reason = 'retry_enqueued', updated_at = :cutoff
+                            WHERE id = :rid AND owner_id = :oid"""),
+                    {"ver": new_ver, "cutoff": cutoff, "rid": rid, "oid": oid},
+                )
+                self.enqueue_outbox(
+                    conn,
+                    owner_id=oid,
+                    run_id=rid,
+                    topic="agent.execute_run",
+                    idempotency_key=f"retry:{rid}:{int(row['attempt_count'])}:{new_ver}",
+                )
+                due_retries += 1
+
+            # 5. Recover stranded QUEUED runs that have no active PENDING/CLAIMED outbox intent.
+            stranded_cutoff = cutoff - max(1, int(stranded_queued_after_seconds))
+            stranded_rows = conn.execute(
+                text("""SELECT r.id, r.owner_id, r.state_version FROM agent_runs r
+                        WHERE r.status = 'QUEUED'
+                          AND r.updated_at <= :scut
+                          AND NOT EXISTS (
+                              SELECT 1 FROM agent_outbox o
+                              WHERE o.run_id = r.id AND o.owner_id = r.owner_id
+                                AND o.status IN ('PENDING', 'CLAIMED')
+                          )
+                        FOR UPDATE OF r SKIP LOCKED"""),
+                {"scut": stranded_cutoff},
+            ).mappings().all()
+            for row in stranded_rows:
+                rid, oid = _uuid_str(row["id"]), _uuid_str(row["owner_id"])
+                self.enqueue_outbox(
+                    conn,
+                    owner_id=oid,
+                    run_id=rid,
+                    topic="agent.execute_run",
+                    idempotency_key=f"stranded:{rid}:{int(row['state_version'])}:{cutoff // 30}",
+                )
+                stranded_queued += 1
+
+            # 6. Observe (never auto-release or auto-retry) unknown external outcomes & unsettled budgets.
+            unknown_outcomes = int(conn.execute(
+                text("SELECT COUNT(*) FROM provider_intents WHERE status = 'UNKNOWN_OUTCOME'")
+            ).scalar_one())
+            unsettled_reservations = int(conn.execute(
+                text("""SELECT COUNT(*) FROM agent_runs
+                        WHERE reserved_usd > 0 AND updated_at <= :ucut"""),
+                {"ucut": cutoff - max(1, int(unsettled_after_seconds))},
+            ).scalar_one())
+
+        return {
+            "reclaimed_leases": len(reclaimed_leases),
+            "reclaimed_run_ids": reclaimed_leases,
+            "expired_outbox": expired_outbox,
+            "expired_approvals": expired_approvals,
+            "timed_out_runs": timed_out_runs,
+            "due_retries": due_retries,
+            "stranded_queued": stranded_queued,
+            "unknown_outcomes": unknown_outcomes,
+            "unsettled_reservations": unsettled_reservations,
+        }
+
     # ---------- Budget Ledger (Atomic, FOR UPDATE) ----------
-    def reserve_budget(self, owner_id: str, run_id: str, model: str, amount_usd: Decimal, note: str = "") -> int:
+    def reserve_budget(
+        self,
+        owner_id: str,
+        run_id: str,
+        model: str,
+        amount_usd: Decimal,
+        note: str = "",
+        *,
+        idempotency_key: str | None = None,
+    ) -> int:
         micros = usd_to_micros(amount_usd)
         if micros < 0:
             raise AgentStoreError("Budget reservation must be non-negative.", 422)
@@ -881,6 +1501,15 @@ class PostgresAgentStore:
             run = self._lock_run(conn, owner_id, run_id)
             if not run:
                 raise AgentStoreError("Unknown run.", 404)
+            rid, oid = _uuid_str(run["id"]), _uuid_str(run["owner_id"])
+            if idempotency_key:
+                existing = conn.execute(
+                    text("""SELECT amount_usd FROM budget_ledger
+                            WHERE owner_id = :oid AND idempotency_key = :ikey"""),
+                    {"oid": oid, "ikey": idempotency_key},
+                ).scalar()
+                if existing is not None:
+                    return _decimal_to_micros(existing)
             cap = _decimal_to_micros(run["budget_cap_usd"])
             reserved = _decimal_to_micros(run["reserved_usd"])
             settled = _decimal_to_micros(run["settled_usd"])
@@ -894,14 +1523,14 @@ class PostgresAgentStore:
                 text("""UPDATE agent_runs
                         SET reserved_usd = reserved_usd + :amt, updated_at = :now
                         WHERE id = :rid AND owner_id = :oid"""),
-                {"amt": amt_dec, "now": now, "rid": _uuid_str(run["id"]), "oid": _uuid_str(run["owner_id"])},
+                {"amt": amt_dec, "now": now, "rid": rid, "oid": oid},
             )
             conn.execute(
-                text("""INSERT INTO budget_ledger(run_id, owner_id, entry_type, model, amount_usd, note, created_at)
-                        VALUES (:rid, :oid, 'RESERVE', :model, :amt, :note, :now)"""),
-                {"rid": _uuid_str(run["id"]), "oid": _uuid_str(run["owner_id"]), "model": model, "amt": amt_dec, "note": note, "now": now},
+                text("""INSERT INTO budget_ledger(run_id, owner_id, entry_type, model, amount_usd, note, idempotency_key, created_at)
+                        VALUES (:rid, :oid, 'RESERVE', :model, :amt, :note, :ikey, :now)"""),
+                {"rid": rid, "oid": oid, "model": model, "amt": amt_dec, "note": note, "ikey": idempotency_key, "now": now},
             )
-            self._append_event(conn, _uuid_str(run["id"]), _uuid_str(run["owner_id"]), "BUDGET_RESERVED", {"model": model, "amount_usd": micros_to_usd(micros)})
+            self._append_event(conn, rid, oid, "BUDGET_RESERVED", {"model": model, "amount_usd": micros_to_usd(micros)})
         return micros
 
     def settle_budget(
@@ -914,6 +1543,8 @@ class PostgresAgentStore:
         input_tokens: int,
         output_tokens: int,
         note: str = "",
+        *,
+        idempotency_key: str | None = None,
     ) -> None:
         actual_micros = usd_to_micros(actual_usd)
         actual_dec = _micros_to_decimal(actual_micros)
@@ -922,6 +1553,15 @@ class PostgresAgentStore:
             run = self._lock_run(conn, owner_id, run_id)
             if not run:
                 raise AgentStoreError("Unknown run.", 404)
+            rid, oid = _uuid_str(run["id"]), _uuid_str(run["owner_id"])
+            if idempotency_key:
+                existing = conn.execute(
+                    text("""SELECT 1 FROM budget_ledger
+                            WHERE owner_id = :oid AND idempotency_key = :ikey"""),
+                    {"oid": oid, "ikey": idempotency_key},
+                ).first()
+                if existing is not None:
+                    return
             current_reserved = _decimal_to_micros(run["reserved_usd"])
             release = min(reserved_micros, current_reserved)
             release_dec = _micros_to_decimal(release)
@@ -939,22 +1579,23 @@ class PostgresAgentStore:
                     "in_tok": input_tokens,
                     "out_tok": output_tokens,
                     "now": now,
-                    "rid": _uuid_str(run["id"]),
-                    "oid": _uuid_str(run["owner_id"]),
+                    "rid": rid,
+                    "oid": oid,
                 },
             )
             conn.execute(
                 text("""INSERT INTO budget_ledger(
-                            run_id, owner_id, entry_type, model, amount_usd, input_tokens, output_tokens, note, created_at
-                        ) VALUES (:rid, :oid, 'SETTLE', :model, :act, :in_tok, :out_tok, :note, :now)"""),
+                            run_id, owner_id, entry_type, model, amount_usd, input_tokens, output_tokens, note, idempotency_key, created_at
+                        ) VALUES (:rid, :oid, 'SETTLE', :model, :act, :in_tok, :out_tok, :note, :ikey, :now)"""),
                 {
-                    "rid": _uuid_str(run["id"]),
-                    "oid": _uuid_str(run["owner_id"]),
+                    "rid": rid,
+                    "oid": oid,
                     "model": model,
                     "act": actual_dec,
                     "in_tok": input_tokens,
                     "out_tok": output_tokens,
                     "note": note,
+                    "ikey": idempotency_key,
                     "now": now,
                 },
             )
@@ -964,15 +1605,24 @@ class PostgresAgentStore:
                                 run_id, owner_id, entry_type, model, amount_usd, note, created_at
                             ) VALUES (:rid, :oid, 'RELEASE', :model, :amt, 'Unused reservation released', :now)"""),
                     {
-                        "rid": _uuid_str(run["id"]),
-                        "oid": _uuid_str(run["owner_id"]),
+                        "rid": rid,
+                        "oid": oid,
                         "model": model,
                         "amt": _micros_to_decimal(release - actual_micros),
                         "now": now,
                     },
                 )
 
-    def release_budget(self, owner_id: str, run_id: str, model: str, reserved_micros: int, note: str = "") -> None:
+    def release_budget(
+        self,
+        owner_id: str,
+        run_id: str,
+        model: str,
+        reserved_micros: int,
+        note: str = "",
+        *,
+        idempotency_key: str | None = None,
+    ) -> None:
         if reserved_micros <= 0:
             return
         now = int(time.time())
@@ -980,6 +1630,15 @@ class PostgresAgentStore:
             run = self._lock_run(conn, owner_id, run_id)
             if not run:
                 return
+            rid, oid = _uuid_str(run["id"]), _uuid_str(run["owner_id"])
+            if idempotency_key:
+                existing = conn.execute(
+                    text("""SELECT 1 FROM budget_ledger
+                            WHERE owner_id = :oid AND idempotency_key = :ikey"""),
+                    {"oid": oid, "ikey": idempotency_key},
+                ).first()
+                if existing is not None:
+                    return
             current_reserved = _decimal_to_micros(run["reserved_usd"])
             release = min(reserved_micros, current_reserved)
             release_dec = _micros_to_decimal(release)
@@ -987,17 +1646,18 @@ class PostgresAgentStore:
                 text("""UPDATE agent_runs
                         SET reserved_usd = reserved_usd - :rel, updated_at = :now
                         WHERE id = :rid AND owner_id = :oid"""),
-                {"rel": release_dec, "now": now, "rid": _uuid_str(run["id"]), "oid": _uuid_str(run["owner_id"])},
+                {"rel": release_dec, "now": now, "rid": rid, "oid": oid},
             )
             conn.execute(
-                text("""INSERT INTO budget_ledger(run_id, owner_id, entry_type, model, amount_usd, note, created_at)
-                        VALUES (:rid, :oid, 'RELEASE', :model, :amt, :note, :now)"""),
+                text("""INSERT INTO budget_ledger(run_id, owner_id, entry_type, model, amount_usd, note, idempotency_key, created_at)
+                        VALUES (:rid, :oid, 'RELEASE', :model, :amt, :note, :ikey, :now)"""),
                 {
-                    "rid": _uuid_str(run["id"]),
-                    "oid": _uuid_str(run["owner_id"]),
+                    "rid": rid,
+                    "oid": oid,
                     "model": model,
                     "amt": release_dec,
                     "note": note,
+                    "ikey": idempotency_key,
                     "now": now,
                 },
             )
@@ -1015,6 +1675,8 @@ class PostgresAgentStore:
         max_steps: int = 5,
         idempotency_key: str | None = None,
         conversation_id: str | None = None,
+        deadline_seconds: int | None = None,
+        max_attempts: int = 3,
     ) -> tuple[dict[str, Any], bool]:
         owner_uuid = _validate_uuid(owner_id, "owner_id")
         conv_uuid = _validate_uuid(conversation_id, "conversation_id") if conversation_id else None
@@ -1025,7 +1687,18 @@ class PostgresAgentStore:
             "budget_cap_usd": round(budget_cap_usd, 6),
             "max_steps": max_steps,
         }
+        safe_max_attempts = max(1, min(10, int(max_attempts)))
+        safe_deadline_seconds = max(1, int(deadline_seconds)) if deadline_seconds is not None else None
         payload_hash = hashlib.sha256(
+            _json_dumps({
+                **base_payload,
+                "conversation_id": conv_uuid,
+                "deadline_seconds": safe_deadline_seconds,
+                "max_attempts": safe_max_attempts,
+            }).encode("utf-8")
+        ).hexdigest()
+        # Preserve backwards compatibility for pre-0008 legacy hashes when defaults match.
+        conv_legacy_hash = hashlib.sha256(
             _json_dumps({**base_payload, "conversation_id": conv_uuid}).encode("utf-8")
         ).hexdigest()
         legacy_payload_hash = hashlib.sha256(_json_dumps(base_payload).encode("utf-8")).hexdigest()
@@ -1034,15 +1707,26 @@ class PostgresAgentStore:
             existing_hash = existing_row["payload_hash"]
             if existing_hash == payload_hash:
                 return True
+            if safe_deadline_seconds is not None or safe_max_attempts != 3:
+                return False
             existing_conv = _uuid_str(existing_row["conversation_id"]) or None
+            if existing_hash == conv_legacy_hash and existing_conv == conv_uuid:
+                return True
             return existing_hash == legacy_payload_hash and existing_conv == conv_uuid
 
         now = int(time.time())
         cap_dec = _micros_to_decimal(usd_to_micros(max(0.0, budget_cap_usd)))
+        deadline_at = (now + safe_deadline_seconds) if safe_deadline_seconds is not None else None
+        max_concurrent = int(os.getenv("BRANCHVOICE_MAX_CONCURRENT_RUNS_PER_OWNER", "10"))
         run_id = str(uuid.uuid4())
 
         try:
             with self.engine.begin() as conn:
+                # Serialize concurrent run creation/admission checks per owner (other owners unaffected).
+                conn.execute(
+                    text("SELECT id FROM owners WHERE id = :oid FOR UPDATE"),
+                    {"oid": owner_uuid},
+                )
                 if idempotency_key:
                     existing = conn.execute(
                         text("""SELECT * FROM agent_runs
@@ -1054,15 +1738,29 @@ class PostgresAgentStore:
                             raise AgentStoreError("Idempotency key was already used with a different command.", 409)
                         return self._format_run(existing), True
 
+                if max_concurrent > 0:
+                    active_count = int(conn.execute(
+                        text("""SELECT COUNT(*) FROM agent_runs
+                                WHERE owner_id = :oid AND status IN ('QUEUED','PLANNING','RUNNING')"""),
+                        {"oid": owner_uuid},
+                    ).scalar_one())
+                    if active_count >= max_concurrent:
+                        raise AgentStoreError(
+                            f"Concurrent run limit reached ({active_count}/{max_concurrent}). Wait for active runs to finish.",
+                            429,
+                        )
+
                 row = conn.execute(
                     text("""INSERT INTO agent_runs(
                                 id, owner_id, workflow_version, idempotency_key, payload_hash, prompt,
                                 input_source, speech_provenance, router_mode, status, state_version,
-                                transition_reason, budget_cap_usd, max_steps, conversation_id, created_at, updated_at
+                                transition_reason, budget_cap_usd, max_steps, conversation_id,
+                                deadline_at, max_attempts, created_at, updated_at
                             ) VALUES (
                                 :id, :oid, 'agent-v1', :ikey, :phash, :prompt,
                                 :src, :prov, :rmode, 'QUEUED', 1,
-                                'submitted', :cap, :max_steps, :cid, :now, :now
+                                'submitted', :cap, :max_steps, :cid,
+                                :deadline_at, :max_attempts, :now, :now
                             ) RETURNING *"""),
                     {
                         "id": run_id,
@@ -1076,6 +1774,8 @@ class PostgresAgentStore:
                         "cap": cap_dec,
                         "max_steps": max_steps,
                         "cid": conv_uuid,
+                        "deadline_at": deadline_at,
+                        "max_attempts": safe_max_attempts,
                         "now": now,
                     },
                 ).mappings().one()
@@ -1122,17 +1822,98 @@ class PostgresAgentStore:
                     return self._format_run(existing), True
             raise AgentStoreError("Failed to create run due to integrity constraint.", 409) from exc
 
-    def list_runs(self, owner_id: str, limit: int = 30) -> list[dict[str, Any]]:
+    def list_runs(self, owner_id: str, limit: int = 30, offset: int = 0) -> list[dict[str, Any]]:
         owner_uuid = _validate_uuid(owner_id, "owner_id")
         with self.engine.connect() as conn:
             rows = conn.execute(
                 text("""SELECT * FROM agent_runs
                         WHERE owner_id = :oid
                         ORDER BY created_at DESC, id DESC
-                        LIMIT :lim"""),
-                {"oid": owner_uuid, "lim": limit},
+                        LIMIT :lim OFFSET :off"""),
+                {"oid": owner_uuid, "lim": max(1, min(200, int(limit))), "off": max(0, int(offset))},
             ).mappings().all()
         return [self._format_run(r) for r in rows]
+
+    def list_checkpoints(self, owner_id: str, run_id: str) -> list[dict[str, Any]]:
+        bundle = self.get_run_bundle(owner_id, run_id)
+        return bundle.get("checkpoints", [])
+
+    def list_receipts(self, owner_id: str, run_id: str) -> list[dict[str, Any]]:
+        bundle = self.get_run_bundle(owner_id, run_id)
+        return bundle.get("receipts", [])
+
+    def list_pending_approvals(self, owner_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        oid = _validate_uuid(owner_id, "owner_id")
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                text("""SELECT a.token, a.run_id, a.step_id, a.tool_name, a.target_label,
+                               a.before_json, a.after_json, a.binding_hash, a.estimated_cost_usd,
+                               a.target_task_id, a.target_title, a.target_version, a.resource_version,
+                               a.policy_version, a.expires_at, a.decision, a.created_at
+                        FROM agent_approvals a
+                        WHERE a.owner_id = :oid AND a.decision = 'PENDING'
+                        ORDER BY a.created_at DESC
+                        LIMIT :lim"""),
+                {"oid": oid, "lim": max(1, min(200, int(limit)))},
+            ).mappings().all()
+        return [
+            {
+                "token": r["token"],
+                "run_id": _uuid_str(r["run_id"]),
+                "step_id": _uuid_str(r["step_id"]),
+                "tool_name": r["tool_name"],
+                "target_label": r["target_label"],
+                "before": _parse_json(r["before_json"], {}),
+                "after": _parse_json(r["after_json"], {}),
+                "binding_hash": r["binding_hash"],
+                "estimated_cost_usd": micros_to_usd(_decimal_to_micros(r["estimated_cost_usd"])),
+                "target_task_id": int(r["target_task_id"]) if r["target_task_id"] is not None else None,
+                "target_title": r["target_title"],
+                "target_version": int(r["target_version"]) if r["target_version"] is not None else None,
+                "resource_version": r["resource_version"],
+                "policy_version": r["policy_version"],
+                "expires_at": int(r["expires_at"]),
+                "decision": r["decision"],
+                "created_at": int(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    def increment_tool_call(self, owner_id: str, run_id: str, *, lease_token: str | None = None) -> int:
+        now = int(time.time())
+        with self.engine.begin() as conn:
+            run = self._lock_run(conn, owner_id, run_id)
+            if not run:
+                raise AgentStoreError("Run not found.", 404)
+            self._assert_lease(run, lease_token)
+            rm = dict(run)
+            used = int(rm.get("tool_calls_used") or 0)
+            limit = int(rm.get("max_tool_calls") or 20)
+            if used >= limit:
+                raise AgentStoreError(f"Tool invocation limit exceeded ({used}/{limit}).", 402)
+            conn.execute(
+                text("UPDATE agent_runs SET tool_calls_used = tool_calls_used + 1, updated_at = :now WHERE id = :rid AND owner_id = :oid"),
+                {"now": now, "rid": _uuid_str(run["id"]), "oid": _uuid_str(run["owner_id"])},
+            )
+            return used + 1
+
+    def increment_model_call(self, owner_id: str, run_id: str, *, lease_token: str | None = None) -> int:
+        now = int(time.time())
+        with self.engine.begin() as conn:
+            run = self._lock_run(conn, owner_id, run_id)
+            if not run:
+                raise AgentStoreError("Run not found.", 404)
+            self._assert_lease(run, lease_token)
+            rm = dict(run)
+            used = int(rm.get("model_calls_used") or 0)
+            limit = int(rm.get("max_model_calls") or 5)
+            if used >= limit:
+                raise AgentStoreError(f"Model call limit exceeded ({used}/{limit}).", 402)
+            conn.execute(
+                text("UPDATE agent_runs SET model_calls_used = model_calls_used + 1, updated_at = :now WHERE id = :rid AND owner_id = :oid"),
+                {"now": now, "rid": _uuid_str(run["id"]), "oid": _uuid_str(run["owner_id"])},
+            )
+            return used + 1
 
     def get_run_bundle(self, owner_id: str, run_id: str) -> dict[str, Any]:
         owner_uuid = _validate_uuid(owner_id, "owner_id")
@@ -1833,7 +2614,7 @@ class PostgresAgentStore:
                         )"""),
                 {
                     "rid": rid, "sid": step_id, "oid": oid, "tname": step["tool_name"],
-                    "res": _json_dumps(result_payload), "binding": step["approval_binding"], "now": done_at,
+                    "res": _json_dumps(result_payload), "binding": step.get("approval_binding"), "now": done_at,
                 },
             )
             conn.execute(
@@ -1886,7 +2667,7 @@ class PostgresAgentStore:
                     if not run:
                         raise AgentStoreError("Run not found.", 404)
                     self._assert_lease(run, lease_token)
-                    if run["status"] in TERMINAL_RUN_STATES:
+                    if run["status"] in TERMINAL_RUN_STATES or run["status"] == "CANCELLATION_REQUESTED" or run["cancel_requested"]:
                         return False
                     rid, oid = _uuid_str(run["id"]), _uuid_str(run["owner_id"])
                     conn.execute(
@@ -2031,6 +2812,7 @@ class PostgresAgentStore:
         decision: str,
         *,
         idempotency_key: str | None = None,
+        enqueue_continuation: bool = False,
     ) -> tuple[str, dict[str, Any] | None]:
         if decision not in ("APPROVED", "REJECTED"):
             raise AgentStoreError("Decision must be APPROVED or REJECTED.", 422)
@@ -2065,6 +2847,8 @@ class PostgresAgentStore:
                 raise AgentStoreError("Run is paused. Resume the run before deciding this approval.", 409)
             if run["status"] == "CANCELLED" or run["cancel_requested"]:
                 raise AgentStoreError("Run was cancelled. No approval can be executed.", 409)
+            if run["status"] in TERMINAL_RUN_STATES:
+                raise AgentStoreError(f"Run is already finalized ({run['status']}). No approval can be executed.", 409)
             if pin["decision"] != "PENDING":
                 raise AgentStoreError(f"Approval already finalized ({pin['decision']}).", 409)
 
@@ -2251,15 +3035,44 @@ class PostgresAgentStore:
                                 "res": _json_dumps(actual), "binding": pin["binding_hash"], "now": now,
                             },
                         )
+                        new_ver = int(run["state_version"]) + 1
+                        if enqueue_continuation:
+                            conn.execute(
+                                text("""UPDATE agent_runs
+                                        SET steps_completed = steps_completed + 1, status = 'QUEUED',
+                                            state_version = :ver, transition_reason = 'approval_approved_queued',
+                                            lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                                            updated_at = :now
+                                        WHERE id = :rid AND owner_id = :oid"""),
+                                {"ver": new_ver, "now": now, "rid": rid, "oid": oid},
+                            )
+                            self.enqueue_outbox(
+                                conn,
+                                owner_id=oid,
+                                run_id=rid,
+                                topic="agent.execute_run",
+                                idempotency_key=f"approval-cont:{rid}:{_uuid_str(pin['step_id'])}",
+                            )
+                            self._append_event(conn, rid, oid, "STEP_VERIFIED", {
+                                "step_index": int(step["step_index"]),
+                                "tool_name": "complete_task",
+                                "target_id": actual["id"],
+                            })
+                            self._record_audit(
+                                conn, owner_id=oid, run_id=rid, step_id=_uuid_str(pin["step_id"]),
+                                actor_type="owner", actor_id=oid, action="approval_approved",
+                                from_state=run["status"], to_state="QUEUED",
+                            )
+                            return "QUEUED_CONTINUATION", {"step_id": _uuid_str(pin["step_id"])}
                         cont_token = secrets.token_urlsafe(24)
                         conn.execute(
                             text("""UPDATE agent_runs
                                     SET steps_completed = steps_completed + 1, status = 'RUNNING',
-                                        state_version = state_version + 1, transition_reason = 'approval_approved',
+                                        state_version = :ver, transition_reason = 'approval_approved',
                                         lease_owner = 'approval-continuation', lease_token = :ltok,
                                         lease_expires_at = :lexp, updated_at = :now
-                                    WHERE id = :rid"""),
-                            {"ltok": cont_token, "lexp": now + DEFAULT_LEASE_SECONDS, "now": now, "rid": rid},
+                                    WHERE id = :rid AND owner_id = :oid"""),
+                            {"ver": new_ver, "ltok": cont_token, "lexp": now + DEFAULT_LEASE_SECONDS, "now": now, "rid": rid, "oid": oid},
                         )
                         self._append_event(conn, rid, oid, "STEP_VERIFIED", {
                             "step_index": int(step["step_index"]),
@@ -2277,8 +3090,8 @@ class PostgresAgentStore:
                         text("""UPDATE agent_approvals
                                 SET decision = 'APPROVED', decided_at = :now, decision_reason = 'owner_approved',
                                     idempotency_key = :ikey
-                                WHERE token = :tok"""),
-                        {"now": now, "ikey": idempotency_key, "tok": token},
+                                WHERE token = :tok AND owner_id = :oid AND run_id = :rid"""),
+                        {"now": now, "ikey": idempotency_key, "tok": token, "oid": oid, "rid": rid},
                     )
                     intent_id = str(uuid.uuid4())
                     conn.execute(
@@ -2296,15 +3109,42 @@ class PostgresAgentStore:
                         },
                     )
                     conn.execute(
-                        text("UPDATE agent_steps SET status = 'RUNNING', updated_at = :now WHERE id = :sid"),
-                        {"now": now, "sid": pin["step_id"]},
+                        text("UPDATE agent_steps SET status = 'RUNNING', updated_at = :now WHERE id = :sid AND owner_id = :oid AND run_id = :rid"),
+                        {"now": now, "sid": pin["step_id"], "oid": oid, "rid": rid},
                     )
+                    new_ver = int(run["state_version"]) + 1
+                    if enqueue_continuation:
+                        conn.execute(
+                            text("""UPDATE agent_runs
+                                    SET status = 'QUEUED', state_version = :ver,
+                                        transition_reason = 'external_intent_queued',
+                                        lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                                        updated_at = :now
+                                    WHERE id = :rid AND owner_id = :oid"""),
+                            {"ver": new_ver, "now": now, "rid": rid, "oid": oid},
+                        )
+                        self.enqueue_outbox(
+                            conn,
+                            owner_id=oid,
+                            run_id=rid,
+                            topic="agent.execute_run",
+                            idempotency_key=f"approval-ext:{rid}:{_uuid_str(pin['step_id'])}",
+                        )
+                        self._record_audit(
+                            conn, owner_id=oid, run_id=rid, step_id=_uuid_str(pin["step_id"]),
+                            actor_type="owner", actor_id=oid, action="approval_approved_external",
+                            from_state=run["status"], to_state="QUEUED",
+                        )
+                        return "QUEUED_CONTINUATION", {
+                            "step_id": _uuid_str(pin["step_id"]),
+                            "binding_hash": pin["binding_hash"],
+                        }
                     conn.execute(
                         text("""UPDATE agent_runs
-                                SET status = 'RUNNING', state_version = state_version + 1,
+                                SET status = 'RUNNING', state_version = :ver,
                                     transition_reason = 'external_intent_persisted', updated_at = :now
-                                WHERE id = :rid"""),
-                        {"now": now, "rid": rid},
+                                WHERE id = :rid AND owner_id = :oid"""),
+                        {"ver": new_ver, "now": now, "rid": rid, "oid": oid},
                     )
                     self._record_audit(
                         conn, owner_id=oid, run_id=rid, step_id=_uuid_str(pin["step_id"]),
@@ -2345,12 +3185,12 @@ class PostgresAgentStore:
                 conn.execute(
                     text("""UPDATE provider_intents
                             SET status = 'FAILED', detail = 'Cancelled before external dispatch.', updated_at = :now
-                            WHERE id = :iid AND status = 'PENDING'"""),
-                    {"now": now, "iid": intent["id"]},
+                            WHERE id = :iid AND owner_id = :oid AND run_id = :rid AND status = 'PENDING'"""),
+                    {"now": now, "iid": intent["id"], "oid": oid, "rid": _uuid_str(run["id"])},
                 )
                 conn.execute(
-                    text("UPDATE agent_steps SET status = 'CANCELLED', updated_at = :now WHERE id = :sid AND owner_id = :oid"),
-                    {"now": now, "sid": sid, "oid": oid},
+                    text("UPDATE agent_steps SET status = 'CANCELLED', updated_at = :now WHERE id = :sid AND owner_id = :oid AND run_id = :rid"),
+                    {"now": now, "sid": sid, "oid": oid, "rid": _uuid_str(run["id"])},
                 )
                 return None
             if run["status"] == "PAUSED" or run["pause_requested"]:
@@ -2358,8 +3198,8 @@ class PostgresAgentStore:
             updated = conn.execute(
                 text("""UPDATE provider_intents
                         SET status = 'DISPATCHED', updated_at = :now
-                        WHERE id = :iid AND status = 'PENDING'"""),
-                {"now": now, "iid": intent["id"]},
+                        WHERE id = :iid AND owner_id = :oid AND run_id = :rid AND status = 'PENDING'"""),
+                {"now": now, "iid": intent["id"], "oid": oid, "rid": _uuid_str(run["id"])},
             ).rowcount
             if updated != 1:
                 return None
@@ -2392,24 +3232,32 @@ class PostgresAgentStore:
     ) -> str:
         now = int(time.time())
         status = outcome.get("status", "FAILED")
+        sid = _validate_uuid(step_id, "step_id")
         if status == "CONFIRMED":
             with self.engine.begin() as conn:
                 run = self._lock_run(conn, owner_id, run_id)
-                conn.execute(
+                if not run:
+                    raise AgentStoreError("Run not found.", 404)
+                rid, oid = _uuid_str(run["id"]), _uuid_str(run["owner_id"])
+                intent_updated = conn.execute(
                     text("""UPDATE provider_intents
                             SET status = 'CONFIRMED', provider_ref = :pref, detail = :detail, updated_at = :now
-                            WHERE id = :iid"""),
-                    {"pref": outcome.get("provider_ref"), "detail": outcome.get("detail", ""), "now": now, "iid": intent["id"]},
-                )
+                            WHERE id = :iid AND owner_id = :oid AND run_id = :rid"""),
+                    {"pref": outcome.get("provider_ref"), "detail": outcome.get("detail", ""), "now": now, "iid": intent["id"], "oid": oid, "rid": rid},
+                ).rowcount
+                if intent_updated != 1:
+                    raise AgentStoreError("Provider intent ownership mismatch.", 409)
                 verified = {
                     "provider_ref": outcome.get("provider_ref"),
                     "destination": intent["destination"],
                     "idempotency_key": intent["provider_idempotency_key"],
                 }
-                conn.execute(
-                    text("UPDATE agent_steps SET status = 'VERIFIED', result_json = CAST(:res AS jsonb), updated_at = :now WHERE id = :sid"),
-                    {"res": _json_dumps(verified), "now": now, "sid": step_id},
-                )
+                step_updated = conn.execute(
+                    text("UPDATE agent_steps SET status = 'VERIFIED', result_json = CAST(:res AS jsonb), updated_at = :now WHERE id = :sid AND owner_id = :oid AND run_id = :rid"),
+                    {"res": _json_dumps(verified), "now": now, "sid": sid, "oid": oid, "rid": rid},
+                ).rowcount
+                if step_updated != 1:
+                    raise AgentStoreError("Step ownership mismatch.", 409)
                 conn.execute(
                     text("""INSERT INTO agent_receipts(
                                 run_id, step_id, owner_id, tool_name, source, verified_json, binding_hash, recorded_at
@@ -2417,29 +3265,29 @@ class PostgresAgentStore:
                                 :rid, :sid, :oid, 'notify_external_webhook', 'provider-confirmed',
                                 CAST(:res AS jsonb), :binding, :now
                             )"""),
-                    {"rid": run_id, "sid": step_id, "oid": owner_id, "res": _json_dumps(verified), "binding": binding_hash, "now": now},
+                    {"rid": rid, "sid": sid, "oid": oid, "res": _json_dumps(verified), "binding": binding_hash, "now": now},
                 )
                 cancelled = bool(
-                    run and (run["status"] in ("CANCELLED", "CANCELLATION_REQUESTED") or run["cancel_requested"])
+                    run["status"] in ("CANCELLED", "CANCELLATION_REQUESTED") or run["cancel_requested"]
                 )
-                if run and not cancelled:
+                if not cancelled:
                     conn.execute(
                         text("""UPDATE agent_runs
                                 SET status = 'RUNNING', state_version = state_version + 1,
                                     lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
                                     steps_completed = steps_completed + 1, updated_at = :now
-                                WHERE id = :rid"""),
-                        {"now": now, "rid": run_id},
+                                WHERE id = :rid AND owner_id = :oid"""),
+                        {"now": now, "rid": rid, "oid": oid},
                     )
-                elif run and cancelled:
+                else:
                     conn.execute(
                         text("""UPDATE agent_runs
                                 SET lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
                                     steps_completed = steps_completed + 1, updated_at = :now
-                                WHERE id = :rid"""),
-                        {"now": now, "rid": run_id},
+                                WHERE id = :rid AND owner_id = :oid"""),
+                        {"now": now, "rid": rid, "oid": oid},
                     )
-                self._append_event(conn, run_id, owner_id, "STEP_VERIFIED", {
+                self._append_event(conn, rid, oid, "STEP_VERIFIED", {
                     "tool_name": "notify_external_webhook",
                     "provider_ref": outcome.get("provider_ref"),
                     "completed_after_cancel": cancelled,
@@ -2447,15 +3295,19 @@ class PostgresAgentStore:
                 return "CONFIRMED_CANCELLED" if cancelled else "CONFIRMED"
         detail = outcome.get("detail", "Dispatch failed")
         with self.engine.begin() as conn:
+            run = self._lock_run(conn, owner_id, run_id)
+            if not run:
+                raise AgentStoreError("Run not found.", 404)
+            rid, oid = _uuid_str(run["id"]), _uuid_str(run["owner_id"])
             conn.execute(
-                text("UPDATE provider_intents SET status = 'FAILED', detail = :d, updated_at = :now WHERE id = :iid"),
-                {"d": detail, "now": now, "iid": intent["id"]},
+                text("UPDATE provider_intents SET status = 'FAILED', detail = :d, updated_at = :now WHERE id = :iid AND owner_id = :oid AND run_id = :rid"),
+                {"d": detail, "now": now, "iid": intent["id"], "oid": oid, "rid": rid},
             )
             conn.execute(
-                text("UPDATE agent_steps SET status = 'FAILED', error = :d, updated_at = :now WHERE id = :sid"),
-                {"d": detail, "now": now, "sid": step_id},
+                text("UPDATE agent_steps SET status = 'FAILED', error = :d, updated_at = :now WHERE id = :sid AND owner_id = :oid AND run_id = :rid"),
+                {"d": detail, "now": now, "sid": sid, "oid": oid, "rid": rid},
             )
-        self.fail_run(owner_id, run_id, detail, step_id=step_id, classification="TRANSIENT")
+        self.fail_run(owner_id, run_id, detail, step_id=sid, classification="TRANSIENT")
         return "FAILED"
 
     def reconcile_intent_tx(
@@ -2482,8 +3334,8 @@ class PostgresAgentStore:
             if intent["status"] != "UNKNOWN_OUTCOME":
                 raise AgentStoreError("Intent does not require reconciliation.", 409)
             step = conn.execute(
-                text("SELECT * FROM agent_steps WHERE id = :sid"),
-                {"sid": intent["step_id"]},
+                text("SELECT * FROM agent_steps WHERE id = :sid AND owner_id = :oid AND run_id = :rid"),
+                {"sid": intent["step_id"], "oid": oid, "rid": rid},
             ).mappings().one()
             if provider_confirmed:
                 verified = {
@@ -2495,14 +3347,14 @@ class PostgresAgentStore:
                     text("""UPDATE provider_intents
                             SET status = 'CONFIRMED', provider_ref = :pref,
                                 detail = 'Reconciled as confirmed', updated_at = :now
-                            WHERE id = :iid"""),
-                    {"pref": verified["provider_ref"], "now": now, "iid": intent["id"]},
+                            WHERE id = :iid AND owner_id = :oid AND run_id = :rid"""),
+                    {"pref": verified["provider_ref"], "now": now, "iid": intent["id"], "oid": oid, "rid": rid},
                 )
                 conn.execute(
                     text("""UPDATE agent_steps
                             SET status = 'VERIFIED', result_json = CAST(:res AS jsonb), error = '', updated_at = :now
-                            WHERE id = :sid"""),
-                    {"res": _json_dumps(verified), "now": now, "sid": intent["step_id"]},
+                            WHERE id = :sid AND owner_id = :oid AND run_id = :rid"""),
+                    {"res": _json_dumps(verified), "now": now, "sid": intent["step_id"], "oid": oid, "rid": rid},
                 )
                 conn.execute(
                     text("""INSERT INTO agent_receipts(
@@ -2520,13 +3372,13 @@ class PostgresAgentStore:
                                 SET status = 'RUNNING', state_version = state_version + 1,
                                     transition_reason = 'reconciled_confirmed', error = '',
                                     steps_completed = steps_completed + 1, updated_at = :now
-                                WHERE id = :rid"""),
-                        {"now": now, "rid": rid},
+                                WHERE id = :rid AND owner_id = :oid"""),
+                        {"now": now, "rid": rid, "oid": oid},
                     )
                 else:
                     conn.execute(
-                        text("UPDATE agent_runs SET steps_completed = steps_completed + 1, updated_at = :now WHERE id = :rid"),
-                        {"now": now, "rid": rid},
+                        text("UPDATE agent_runs SET steps_completed = steps_completed + 1, updated_at = :now WHERE id = :rid AND owner_id = :oid"),
+                        {"now": now, "rid": rid, "oid": oid},
                     )
                 self._append_event(conn, rid, oid, "RECONCILED", {
                     "intent_id": _uuid_str(intent["id"]),
@@ -2535,12 +3387,12 @@ class PostgresAgentStore:
                 })
                 return not cancelled
             conn.execute(
-                text("UPDATE provider_intents SET status = 'FAILED', detail = 'Reconciled as not delivered', updated_at = :now WHERE id = :iid"),
-                {"now": now, "iid": intent["id"]},
+                text("UPDATE provider_intents SET status = 'FAILED', detail = 'Reconciled as not delivered', updated_at = :now WHERE id = :iid AND owner_id = :oid AND run_id = :rid"),
+                {"now": now, "iid": intent["id"], "oid": oid, "rid": rid},
             )
             conn.execute(
-                text("UPDATE agent_steps SET status = 'FAILED', error = 'Reconciled as not delivered.', updated_at = :now WHERE id = :sid"),
-                {"now": now, "sid": intent["step_id"]},
+                text("UPDATE agent_steps SET status = 'FAILED', error = 'Reconciled as not delivered.', updated_at = :now WHERE id = :sid AND owner_id = :oid AND run_id = :rid"),
+                {"now": now, "sid": intent["step_id"], "oid": oid, "rid": rid},
             )
             conn.execute(
                 text("""UPDATE agent_runs
@@ -2548,8 +3400,8 @@ class PostgresAgentStore:
                             transition_reason = 'reconciled_absent',
                             error = 'External write confirmed absent after reconciliation.',
                             updated_at = :now
-                        WHERE id = :rid"""),
-                {"now": now, "rid": rid},
+                        WHERE id = :rid AND owner_id = :oid"""),
+                {"now": now, "rid": rid, "oid": oid},
             )
             self._append_event(conn, rid, oid, "RECONCILED", {"intent_id": _uuid_str(intent["id"]), "confirmed": False})
             return False
@@ -2577,7 +3429,7 @@ class PostgresAgentStore:
                 action="run_paused", from_state=run["status"], to_state="PAUSED",
             )
 
-    def resume_run_tx(self, owner_id: str, run_id: str) -> None:
+    def resume_run_tx(self, owner_id: str, run_id: str, *, enqueue_continuation: bool = False) -> None:
         now = int(time.time())
         with self.engine.begin() as conn:
             run = self._lock_run(conn, owner_id, run_id)
@@ -2588,19 +3440,122 @@ class PostgresAgentStore:
             if run["lease_owner"] and run["lease_expires_at"] and int(run["lease_expires_at"]) > now:
                 raise AgentStoreError("Run still has an active execution lease. Wait for it to finish before resuming.", 409)
             rid, oid = _uuid_str(run["id"]), _uuid_str(run["owner_id"])
+            new_ver = int(run["state_version"]) + 1
+            next_status = "QUEUED" if enqueue_continuation else run["status"]
+            if enqueue_continuation:
+                validate_run_transition(run["status"], "QUEUED")
             conn.execute(
                 text("""UPDATE agent_runs
-                        SET pause_requested = false, error = '',
-                            state_version = state_version + 1, transition_reason = 'owner_resumed',
+                        SET pause_requested = false, error = '', status = :next_status,
+                            state_version = :ver, transition_reason = 'owner_resumed',
                             updated_at = :now
                         WHERE id = :rid AND owner_id = :oid"""),
-                {"now": now, "rid": rid, "oid": oid},
+                {"next_status": next_status, "ver": new_ver, "now": now, "rid": rid, "oid": oid},
             )
-            self._append_event(conn, rid, oid, "RESUMED", {"from_status": run["status"]})
+            if enqueue_continuation:
+                self.enqueue_outbox(
+                    conn,
+                    owner_id=oid,
+                    run_id=rid,
+                    topic="agent.execute_run",
+                    idempotency_key=f"resume:{rid}:{new_ver}",
+                )
+            self._append_event(conn, rid, oid, "RESUMED", {"from_status": run["status"], "to_status": next_status})
             self._record_audit(
                 conn, owner_id=oid, run_id=rid, actor_type="owner", actor_id=oid,
-                action="run_resumed", from_state=run["status"], to_state=run["status"],
+                action="run_resumed", from_state=run["status"], to_state=next_status,
             )
+
+    def retry_run_tx(
+        self,
+        owner_id: str,
+        run_id: str,
+        *,
+        enqueue_continuation: bool = True,
+        deadline_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """Manually retry an eligible FAILED, INTERRUPTED, or TIMED_OUT run."""
+        now = int(time.time())
+        with self.engine.begin() as conn:
+            run = self._lock_run(conn, owner_id, run_id)
+            if not run:
+                raise AgentStoreError("Run not found.", 404)
+            rid, oid = _uuid_str(run["id"]), _uuid_str(run["owner_id"])
+            if run["status"] not in ("FAILED", "INTERRUPTED", "TIMED_OUT"):
+                raise AgentStoreError(f"Run in state {run['status']} is not eligible for manual retry.", 409)
+            # Refuse retrying uncertain or failed external writes, denied policy steps, or finalized approvals.
+            blocked_intent = conn.execute(
+                text("""SELECT status FROM provider_intents
+                        WHERE owner_id = :oid AND run_id = :rid AND status IN ('DISPATCHED', 'UNKNOWN_OUTCOME', 'FAILED')
+                        LIMIT 1"""),
+                {"oid": oid, "rid": rid},
+            ).scalar()
+            if blocked_intent is not None:
+                if blocked_intent in ("DISPATCHED", "UNKNOWN_OUTCOME"):
+                    raise AgentStoreError("External write outcome is unknown; reconcile before retrying.", 409)
+                raise AgentStoreError(
+                    "External provider intent already failed; start a new run for a fresh approval and idempotency key.",
+                    409,
+                )
+            blocked_approval = conn.execute(
+                text("""SELECT decision FROM agent_approvals
+                        WHERE owner_id = :oid AND run_id = :rid AND decision IN ('REJECTED', 'EXPIRED', 'STALE', 'RESTART')
+                        LIMIT 1"""),
+                {"oid": oid, "rid": rid},
+            ).scalar()
+            if blocked_approval is not None:
+                raise AgentStoreError(
+                    f"Approval was finalized ({blocked_approval}); start a new run for a fresh approval.",
+                    409,
+                )
+            denied_step = conn.execute(
+                text("""SELECT 1 FROM agent_steps
+                        WHERE owner_id = :oid AND run_id = :rid AND status = 'DENIED'
+                        LIMIT 1"""),
+                {"oid": oid, "rid": rid},
+            ).first()
+            if denied_step is not None:
+                raise AgentStoreError("Policy-denied run cannot be retried.", 409)
+            old_deadline = int(run["deadline_at"]) if dict(run).get("deadline_at") is not None else None
+            if deadline_seconds is not None:
+                new_deadline: int | None = now + max(5, int(deadline_seconds))
+            elif old_deadline is not None and old_deadline <= now:
+                # Clear expired deadline on explicit manual retry unless caller supplied a replacement.
+                new_deadline = None
+            else:
+                new_deadline = old_deadline
+            conn.execute(
+                text("""UPDATE agent_steps SET status = 'PLANNED', error = '', updated_at = :now
+                        WHERE owner_id = :oid AND run_id = :rid AND status = 'FAILED'"""),
+                {"now": now, "oid": oid, "rid": rid},
+            )
+            new_ver = int(run["state_version"]) + 1
+            updated = conn.execute(
+                text("""UPDATE agent_runs
+                        SET status = 'QUEUED', error = '', retry_at = NULL,
+                            deadline_at = :deadline_at,
+                            attempt_count = 0, state_version = :ver,
+                            transition_reason = 'manual_retry',
+                            lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                            updated_at = :now
+                        WHERE id = :rid AND owner_id = :oid
+                        RETURNING *"""),
+                {"deadline_at": new_deadline, "ver": new_ver, "now": now, "rid": rid, "oid": oid},
+            ).mappings().one()
+            if enqueue_continuation:
+                self.enqueue_outbox(
+                    conn,
+                    owner_id=oid,
+                    run_id=rid,
+                    topic="agent.execute_run",
+                    idempotency_key=f"manual-retry:{rid}:{new_ver}",
+                )
+            self._append_event(conn, rid, oid, "QUEUED", {"reason": "manual_retry"})
+            self._record_audit(
+                conn, owner_id=oid, run_id=rid, actor_type="owner", actor_id=oid,
+                action="manual_retry", from_state=run["status"], to_state="QUEUED",
+            )
+            return self._format_run(updated)
 
     def cancel_run_tx(self, owner_id: str, run_id: str) -> None:
         now = int(time.time())
@@ -2611,6 +3566,11 @@ class PostgresAgentStore:
             if run["status"] in ("VERIFIED", "CANCELLED"):
                 return
             rid, oid = _uuid_str(run["id"]), _uuid_str(run["owner_id"])
+            active_lease = (
+                run["status"] in ("RUNNING", "PLANNING")
+                and run["lease_expires_at"] is not None
+                and int(run["lease_expires_at"]) > now
+            )
             conn.execute(
                 text("""UPDATE agent_approvals
                         SET decision = 'REJECTED', decided_at = :now, decision_reason = 'run_cancelled'
@@ -2623,17 +3583,32 @@ class PostgresAgentStore:
                         WHERE owner_id = :oid AND run_id = :rid AND status IN ('PLANNED', 'AWAITING_APPROVAL')"""),
                 {"now": now, "oid": oid, "rid": rid},
             )
-            conn.execute(
-                text("""UPDATE agent_runs
-                        SET cancel_requested = true, status = 'CANCELLED',
-                            state_version = state_version + 1, transition_reason = 'owner_cancelled',
-                            lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
-                            summary = 'Cancelled by owner.', updated_at = :now
-                        WHERE id = :rid AND owner_id = :oid"""),
-                {"now": now, "rid": rid, "oid": oid},
-            )
-            self._append_event(conn, rid, oid, "CANCELLED", {"requested_by": "owner"})
-            self._record_audit(
-                conn, owner_id=oid, run_id=rid, actor_type="owner", actor_id=oid,
-                action="run_cancelled", from_state=run["status"], to_state="CANCELLED",
-            )
+            if active_lease:
+                conn.execute(
+                    text("""UPDATE agent_runs
+                            SET cancel_requested = true, status = 'CANCELLATION_REQUESTED',
+                                state_version = state_version + 1, transition_reason = 'owner_cancel_requested',
+                                summary = 'Cancellation requested; waiting for active worker checkpoint.', updated_at = :now
+                            WHERE id = :rid AND owner_id = :oid"""),
+                    {"now": now, "rid": rid, "oid": oid},
+                )
+                self._append_event(conn, rid, oid, "CANCELLATION_REQUESTED", {"requested_by": "owner"})
+                self._record_audit(
+                    conn, owner_id=oid, run_id=rid, actor_type="owner", actor_id=oid,
+                    action="run_cancel_requested", from_state=run["status"], to_state="CANCELLATION_REQUESTED",
+                )
+            else:
+                conn.execute(
+                    text("""UPDATE agent_runs
+                            SET cancel_requested = true, status = 'CANCELLED',
+                                state_version = state_version + 1, transition_reason = 'owner_cancelled',
+                                lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                                summary = 'Cancelled by owner.', updated_at = :now
+                            WHERE id = :rid AND owner_id = :oid"""),
+                    {"now": now, "rid": rid, "oid": oid},
+                )
+                self._append_event(conn, rid, oid, "CANCELLED", {"requested_by": "owner"})
+                self._record_audit(
+                    conn, owner_id=oid, run_id=rid, actor_type="owner", actor_id=oid,
+                    action="run_cancelled", from_state=run["status"], to_state="CANCELLED",
+                )

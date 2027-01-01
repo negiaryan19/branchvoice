@@ -44,9 +44,12 @@ const STATUS_BADGE: Record<string, string> = {
   VERIFIED: 'ok',
   AWAITING_APPROVAL: 'amber',
   RECONCILING: 'amber',
+  RETRY_SCHEDULED: 'amber',
+  CANCELLATION_REQUESTED: 'amber',
   PAUSED: 'amber',
   INTERRUPTED: 'amber',
   FAILED: 'bad',
+  TIMED_OUT: 'bad',
   CANCELLED: '',
 }
 
@@ -111,7 +114,7 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
       return
     }
     const runId = active.run.id
-    if (['VERIFIED', 'FAILED', 'CANCELLED'].includes(active.run.status)) {
+    if (['VERIFIED', 'FAILED', 'CANCELLED', 'TIMED_OUT'].includes(active.run.status)) {
       setSseState('idle')
       return
     }
@@ -236,7 +239,17 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
     try {
       const bundle = await decideAgentApproval(active.run.id, pendingApproval.token, decision)
       setActive(bundle)
-      setNotice(decision === 'REJECTED' ? 'Rejected. No state changed.' : 'Approved and verified.')
+      if (decision === 'REJECTED') {
+        setNotice('Rejected. No state changed.')
+      } else if (bundle.run.status === 'VERIFIED') {
+        setNotice('Approved and verified.')
+      } else if (bundle.run.status === 'QUEUED') {
+        setNotice('Approved and queued for background execution.')
+      } else if (bundle.run.status === 'RECONCILING') {
+        setNotice('Approved; awaiting external outcome reconciliation.')
+      } else {
+        setNotice(`Approval recorded; current status: ${bundle.run.status}.`)
+      }
       await loadRuns()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Approval failed.')
@@ -330,7 +343,13 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
             <span>{status ? `${status.backend} · ${status.tools.length} allowlisted tools` : 'Connecting…'}</span>
           </span>
           <span className="bv-small">
-            Cloud stack: {status?.cloud_stack ?? 'checking'} · Schema: {status?.postgres_migration ?? '0005'}
+            Cloud stack: {status?.cloud_stack ?? 'checking'} · Mode: {status?.execution_mode ?? 'inline'} · Schema: {status?.postgres_migration ?? '0008'}
+            {status?.dependencies?.workers
+              ? ` · Workers: ${status.dependencies.workers.celery_online} celery / ${status.dependencies.workers.dispatcher_online} disp`
+              : ''}
+            {status?.dependencies?.outbox
+              ? ` · Outbox: ${status.dependencies.outbox.pending} pending`
+              : ''}
             {status?.cloud_reasons?.length ? ` (${status.cloud_reasons.slice(0, 2).join(', ')})` : ''}
           </span>
         </div>
@@ -484,7 +503,7 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
                       <span>{active.run.status === 'INTERRUPTED' ? 'Recover' : 'Resume'}</span>
                     </button>
                   )}
-                  {!['VERIFIED', 'CANCELLED', 'FAILED'].includes(active.run.status) && (
+                  {!['VERIFIED', 'CANCELLED', 'FAILED', 'TIMED_OUT'].includes(active.run.status) && (
                     <button type="button" className="bv-btn bv-btn-compact" disabled={busy} onClick={() => void handleControl('cancel')}>
                       <XCircle size={14} aria-hidden="true" />
                       <span>Cancel</span>

@@ -112,6 +112,8 @@ class CreateRunRequest(StrictBody):
     router_mode: Literal["rules", "claude"] = "rules"
     budget_cap_usd: float = Field(default=0.05, ge=0.0, le=5.0)
     max_steps: int = Field(default=5, ge=1, le=12)
+    deadline_seconds: int | None = Field(default=None, ge=5, le=3600)
+    max_attempts: int = Field(default=3, ge=1, le=10)
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
     conversation_id: str | None = Field(default=None, min_length=8, max_length=64)
 
@@ -138,6 +140,10 @@ class ReconcileRequest(StrictBody):
     provider_ref: str = Field(default="", max_length=128)
 
 
+class RetryRunRequest(StrictBody):
+    deadline_seconds: int | None = Field(default=None, ge=5, le=3600)
+
+
 class CreateAgentTaskRequest(StrictBody):
     title: str = Field(min_length=1, max_length=160)
 
@@ -148,19 +154,41 @@ def agent_page():
     return FileResponse(target, headers={"X-Frame-Options": "DENY", "Cache-Control": "no-store"})
 
 
+def _is_async_celery_mode(store: Any) -> bool:
+    return (
+        _backend_label(store) == "postgres-durable"
+        and os.getenv("BRANCHVOICE_AGENT_EXECUTION_MODE", "inline").strip().casefold() == "celery"
+    )
+
+
 @router.get("/api/agent/status")
 def agent_status():
     engine = get_default_engine()
     deps = probe_cloud_dependencies()
     return {
         "backend": _backend_label(engine.store),
-        "postgres_migration": "0006_durable_agent_store",
+        "execution_mode": "celery" if _is_async_celery_mode(engine.store) else "inline",
+        "postgres_migration": "0008_durable_execution_runtime",
         "cloud_stack": deps["status"],
+        "execution_ready": deps["execution_ready"],
         "cloud_reasons": deps["reasons"],
         "dependencies": deps,
         "anthropic_key_configured": deps["anthropic_key_configured"],
         "tools": engine.registry.list_public(),
     }
+
+
+@router.get("/api/agent/health")
+def agent_health():
+    return probe_cloud_dependencies()
+
+
+@router.get("/api/agent/ready")
+def agent_ready(response: Response):
+    deps = probe_cloud_dependencies()
+    if not deps["execution_ready"]:
+        response.status_code = 503
+    return deps
 
 
 @router.post("/api/agent/session")
@@ -289,22 +317,56 @@ def create_agent_task(
 
 @router.get("/api/agent/runs")
 def list_runs(
+    limit: int = Query(default=30, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     authorization: str | None = Header(default=None),
     bv_owner_session: str | None = Cookie(default=None),
 ):
     owner = _require_owner(authorization, bv_owner_session)
-    return {"runs": get_default_store().list_runs(owner["owner_id"])}
+    store = get_default_store()
+    if hasattr(store, "run_recovery_sweep"):
+        return {"runs": store.list_runs(owner["owner_id"], limit=limit, offset=offset), "limit": limit, "offset": offset}
+    return {"runs": store.list_runs(owner["owner_id"], limit=limit), "limit": limit, "offset": 0}
+
+
+@router.get("/api/agent/approvals/pending")
+def list_pending_approvals(
+    limit: int = Query(default=50, ge=1, le=200),
+    authorization: str | None = Header(default=None),
+    bv_owner_session: str | None = Cookie(default=None),
+):
+    owner = _require_owner(authorization, bv_owner_session)
+    store = get_default_store()
+    if not hasattr(store, "list_pending_approvals"):
+        raise HTTPException(501, "Pending approval listing requires PostgreSQL AgentStore.")
+    return {"approvals": store.list_pending_approvals(owner["owner_id"], limit=limit)}
+
+
+@router.get("/api/agent/outbox/failed")
+def list_failed_outbox(
+    limit: int = Query(default=50, ge=1, le=200),
+    authorization: str | None = Header(default=None),
+    bv_owner_session: str | None = Cookie(default=None),
+):
+    owner = _require_owner(authorization, bv_owner_session)
+    store = get_default_store()
+    if not hasattr(store, "list_failed_outbox"):
+        raise HTTPException(501, "Outbox inspection requires PostgreSQL AgentStore.")
+    return {"failed": store.list_failed_outbox(owner_id=owner["owner_id"], limit=limit)}
 
 
 @router.post("/api/agent/runs")
 def create_run(
     body: CreateRunRequest,
+    response: Response,
     authorization: str | None = Header(default=None),
     bv_owner_session: str | None = Cookie(default=None),
 ):
     owner = _require_owner(authorization, bv_owner_session)
+    engine = get_default_engine()
+    enqueue_only = _is_async_celery_mode(engine.store)
     try:
-        return get_default_engine().submit_and_run(
+        bundle = engine.submit_and_run(
             owner_id=owner["owner_id"],
             prompt=body.prompt,
             input_source=body.input_source,
@@ -312,9 +374,15 @@ def create_run(
             router_mode=body.router_mode,
             budget_cap_usd=body.budget_cap_usd,
             max_steps=body.max_steps,
+            deadline_seconds=body.deadline_seconds,
+            max_attempts=body.max_attempts,
             idempotency_key=body.idempotency_key,
             conversation_id=body.conversation_id,
+            enqueue_only=enqueue_only,
         )
+        if enqueue_only:
+            response.status_code = 202
+        return bundle
     except AgentStoreError as exc:
         raise _map_error(exc) from exc
 
@@ -332,6 +400,38 @@ def get_run(
         raise _map_error(exc) from exc
 
 
+@router.get("/api/agent/runs/{run_id}/checkpoints")
+def get_run_checkpoints(
+    run_id: str,
+    authorization: str | None = Header(default=None),
+    bv_owner_session: str | None = Cookie(default=None),
+):
+    owner = _require_owner(authorization, bv_owner_session)
+    store = get_default_store()
+    try:
+        if hasattr(store, "list_checkpoints"):
+            return {"checkpoints": store.list_checkpoints(owner["owner_id"], run_id)}
+        return {"checkpoints": store.get_run_bundle(owner["owner_id"], run_id).get("checkpoints", [])}
+    except AgentStoreError as exc:
+        raise _map_error(exc) from exc
+
+
+@router.get("/api/agent/runs/{run_id}/receipts")
+def get_run_receipts(
+    run_id: str,
+    authorization: str | None = Header(default=None),
+    bv_owner_session: str | None = Cookie(default=None),
+):
+    owner = _require_owner(authorization, bv_owner_session)
+    store = get_default_store()
+    try:
+        if hasattr(store, "list_receipts"):
+            return {"receipts": store.list_receipts(owner["owner_id"], run_id)}
+        return {"receipts": store.get_run_bundle(owner["owner_id"], run_id).get("receipts", [])}
+    except AgentStoreError as exc:
+        raise _map_error(exc) from exc
+
+
 @router.post("/api/agent/runs/{run_id}/approval")
 def decide_approval(
     run_id: str,
@@ -340,9 +440,15 @@ def decide_approval(
     bv_owner_session: str | None = Cookie(default=None),
 ):
     owner = _require_owner(authorization, bv_owner_session)
+    engine = get_default_engine()
     try:
-        return get_default_engine().decide_approval(
-            owner["owner_id"], run_id, body.token, body.decision, idempotency_key=body.idempotency_key
+        return engine.decide_approval(
+            owner["owner_id"],
+            run_id,
+            body.token,
+            body.decision,
+            idempotency_key=body.idempotency_key,
+            enqueue_continuation=_is_async_celery_mode(engine.store),
         )
     except AgentStoreError as exc:
         raise _map_error(exc) from exc
@@ -368,8 +474,36 @@ def resume_run(
     bv_owner_session: str | None = Cookie(default=None),
 ):
     owner = _require_owner(authorization, bv_owner_session)
+    engine = get_default_engine()
     try:
-        return get_default_engine().resume_run(owner["owner_id"], run_id)
+        return engine.resume_run(
+            owner["owner_id"], run_id, enqueue_continuation=_is_async_celery_mode(engine.store)
+        )
+    except AgentStoreError as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/api/agent/runs/{run_id}/retry")
+def retry_run(
+    run_id: str,
+    response: Response,
+    body: RetryRunRequest | None = None,
+    authorization: str | None = Header(default=None),
+    bv_owner_session: str | None = Cookie(default=None),
+):
+    owner = _require_owner(authorization, bv_owner_session)
+    engine = get_default_engine()
+    enqueue = _is_async_celery_mode(engine.store)
+    try:
+        bundle = engine.retry_run(
+            owner["owner_id"],
+            run_id,
+            enqueue_continuation=enqueue,
+            deadline_seconds=body.deadline_seconds if body else None,
+        )
+        if enqueue:
+            response.status_code = 202
+        return bundle
     except AgentStoreError as exc:
         raise _map_error(exc) from exc
 
@@ -431,7 +565,7 @@ async def stream_run_events(
                 cur = ev["event_id"]
                 yield f"id: {cur}\nevent: agent\ndata: {json.dumps(ev)}\n\n"
             status = store.get_run_bundle(owner["owner_id"], run_id)["run"]["status"]
-            if status in ("VERIFIED", "FAILED", "CANCELLED") and not batch:
+            if status in ("VERIFIED", "FAILED", "CANCELLED", "TIMED_OUT") and not batch:
                 yield f"event: end\ndata: {json.dumps({'status': status})}\n\n"
                 break
             if not batch:
