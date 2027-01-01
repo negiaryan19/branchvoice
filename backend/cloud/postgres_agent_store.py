@@ -247,7 +247,7 @@ class PostgresAgentStore:
         if run_row["lease_token"] != lease_token:
             raise AgentStoreError("Stale worker lease rejected.", 409)
         expires = run_row["lease_expires_at"]
-        if expires is not None and int(expires) <= int(time.time()):
+        if expires is None or int(expires) <= int(time.time()):
             raise AgentStoreError("Worker lease has expired.", 409)
 
     def _format_run(self, row: Any) -> dict[str, Any]:
@@ -2251,13 +2251,15 @@ class PostgresAgentStore:
                                 "res": _json_dumps(actual), "binding": pin["binding_hash"], "now": now,
                             },
                         )
+                        cont_token = secrets.token_urlsafe(24)
                         conn.execute(
                             text("""UPDATE agent_runs
                                     SET steps_completed = steps_completed + 1, status = 'RUNNING',
                                         state_version = state_version + 1, transition_reason = 'approval_approved',
-                                        updated_at = :now
+                                        lease_owner = 'approval-continuation', lease_token = :ltok,
+                                        lease_expires_at = :lexp, updated_at = :now
                                     WHERE id = :rid"""),
-                            {"now": now, "rid": rid},
+                            {"ltok": cont_token, "lexp": now + DEFAULT_LEASE_SECONDS, "now": now, "rid": rid},
                         )
                         self._append_event(conn, rid, oid, "STEP_VERIFIED", {
                             "step_index": int(step["step_index"]),
@@ -2269,7 +2271,7 @@ class PostgresAgentStore:
                             actor_type="owner", actor_id=oid, action="approval_approved",
                             from_state=run["status"], to_state="RUNNING",
                         )
-                        return "ADVANCED", None
+                        return "ADVANCED", {"lease_token": cont_token}
                 elif pin["tool_name"] == "notify_external_webhook":
                     conn.execute(
                         text("""UPDATE agent_approvals

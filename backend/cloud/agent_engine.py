@@ -397,7 +397,7 @@ class AgentEngine:
         if action == "DISPATCH_EXTERNAL" and meta is not None:
             self._dispatch_external_intent(owner_id, run_id, meta["step_id"], meta["binding_hash"])
             return self.store.get_run_bundle(owner_id, run_id)
-        return self._advance_steps(owner_id, run_id)
+        return self._advance_steps(owner_id, run_id, lease_token=(meta or {}).get("lease_token"))
 
     def _dispatch_external_intent(self, owner_id: str, run_id: str, step_id: str, binding_hash: str) -> None:
         intent = self.store.begin_external_dispatch(owner_id, run_id, step_id)

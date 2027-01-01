@@ -8,8 +8,10 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import os
+from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -29,7 +31,7 @@ if IS_POSTGRES:
     from sqlalchemy import create_engine, text
     from sqlalchemy.exc import IntegrityError, ProgrammingError, DBAPIError
 
-    from backend import agent_api
+    from backend import agent_api, storage
     from backend.cloud.agent_engine import AgentEngine
     from backend.cloud.agent_states import can_transition_run
     from backend.cloud.agent_store import AgentStore, AgentStoreError
@@ -95,6 +97,8 @@ class PostgresAgentStoreIntegrationTests(unittest.TestCase):
         cls.store.dispose()
 
     def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(storage.use_data(Path(tmp)))
         _reset_tables(self.store)
         self.engine = AgentEngine(self.store)
         self.alice = self.store.create_owner("alice")
@@ -712,3 +716,71 @@ class PostgresAgentStoreIntegrationTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertEqual(self.store.get_run_bundle(self.alice["owner_id"], cancelled_run["id"])["run"]["status"], "CANCELLED")
+
+    def test_14_premerge_audit_regressions(self):
+        # 1. SQLite reclaim_expired_leases clears lease_token AND _assert_lease rejects null expiry.
+        with tempfile.TemporaryDirectory() as tmp:
+            sq = AgentStore(Path(tmp) / "sq.sqlite3")
+            owner = sq.create_owner("sq-lease")
+            run, _ = sq.create_run(owner_id=owner["owner_id"], prompt="Add task Fence")
+            claim = sq.claim_run_lease(owner["owner_id"], run["id"], "w-dead")
+            old_tok = claim["lease_token"]
+            with sq.tx() as db:
+                db.execute(
+                    "UPDATE agent_runs SET lease_expires_at=? WHERE id=?",
+                    (int(time.time()) - 10, run["id"]),
+                )
+            self.assertEqual(sq.reclaim_expired_leases(), [run["id"]])
+            with self.assertRaises(AgentStoreError) as stale_ctx:
+                sq.save_planned_steps(owner["owner_id"], run["id"], [], lease_token=old_tok)
+            self.assertEqual(stale_ctx.exception.status_code, 409)
+            # Direct null-expiry row with matching token must still fail closed.
+            with sq.tx() as db:
+                db.execute(
+                    "UPDATE agent_runs SET lease_token=?, lease_expires_at=NULL WHERE id=?",
+                    ("orphan-tok", run["id"]),
+                )
+            with self.assertRaises(AgentStoreError) as null_exp_ctx:
+                sq.mark_run_running(owner["owner_id"], run["id"], lease_token="orphan-tok")
+            self.assertEqual(null_exp_ctx.exception.status_code, 409)
+
+        # 2. PostgreSQL decide_approval_tx commits a recoverable continuation lease atomically.
+        self.store.create_task(self.alice["owner_id"], "Step one")
+        multi = self.engine.submit_and_run(
+            owner_id=self.alice["owner_id"],
+            prompt="Complete task 1 and add task Followup",
+        )
+        self.assertEqual(multi["run"]["status"], "AWAITING_APPROVAL")
+        action, meta = self.store.decide_approval_tx(
+            self.alice["owner_id"], multi["run"]["id"], multi["approvals"][0]["token"], "APPROVED"
+        )
+        self.assertEqual(action, "ADVANCED")
+        self.assertIsNotNone((meta or {}).get("lease_token"))
+        # Simulate crash before _advance_steps finishes step 2: lease expiry triggers reclaim!
+        reclaimed = self.store.reclaim_expired_leases(now=int(time.time()) + 120)
+        self.assertIn(multi["run"]["id"], reclaimed)
+        interrupted = self.store.get_run_bundle(self.alice["owner_id"], multi["run"]["id"])
+        self.assertEqual(interrupted["run"]["status"], "INTERRUPTED")
+        resumed = self.engine.resume_run(self.alice["owner_id"], multi["run"]["id"])
+        self.assertEqual(resumed["run"]["status"], "VERIFIED")
+        titles = sorted(t["title"] for t in self.store.list_tasks(self.alice["owner_id"]))
+        self.assertEqual(titles, ["Followup", "Step one"])
+        self.assertEqual(len(resumed["receipts"]), 2)
+
+        # 3. agent_api cache key stays untouched when PostgreSQL initialization fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            with storage.use_data(Path(tmp)):
+                agent_api._CACHE_KEY = None
+                agent_api._STORE = None
+                agent_api._ENGINE = None
+                with patch.dict(os.environ, {"DATABASE_URL": ""}):
+                    sqlite_store = agent_api.get_default_store()
+                    prev_key = agent_api._CACHE_KEY
+                with patch.dict(os.environ, {"DATABASE_URL": "postgresql://localhost:not-a-port/branchvoice"}):
+                    with self.assertRaises(ValueError):
+                        agent_api.get_default_store()
+                self.assertIs(agent_api._STORE, sqlite_store)
+                self.assertEqual(agent_api._CACHE_KEY, prev_key)
+                agent_api._CACHE_KEY = None
+                agent_api._STORE = None
+                agent_api._ENGINE = None

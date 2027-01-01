@@ -372,7 +372,7 @@ class AgentStore:
                 )
                 db.execute(
                     """UPDATE agent_runs
-                       SET status='FAILED', pause_requested=0, lease_owner=NULL, lease_expires_at=NULL,
+                       SET status='FAILED', pause_requested=0, lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL,
                            error='Pending approval was revoked on server restart. Start a new run to approve again.',
                            updated_at=?
                        WHERE id=? AND status IN ('AWAITING_APPROVAL','PAUSED')""",
@@ -394,7 +394,7 @@ class AgentStore:
                     (now, intent["step_id"]),
                 )
                 db.execute(
-                    "UPDATE agent_runs SET status='RECONCILING', lease_owner=NULL, lease_expires_at=NULL, error='External write outcome unknown after restart. Reconcile before retrying.', updated_at=? WHERE id=?",
+                    "UPDATE agent_runs SET status='RECONCILING', lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL, error='External write outcome unknown after restart. Reconcile before retrying.', updated_at=? WHERE id=?",
                     (now, intent["run_id"]),
                 )
                 self._append_event(db, intent["run_id"], intent["owner_id"], "RECONCILING", {
@@ -405,7 +405,7 @@ class AgentStore:
 
             runs = db.execute(
                 """UPDATE agent_runs
-                   SET status='INTERRUPTED', lease_owner=NULL, lease_expires_at=NULL,
+                   SET status='INTERRUPTED', lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL,
                        error='Process restarted before execution finished. Review and recover safely.',
                        updated_at=?
                    WHERE status IN ('RUNNING','PLANNING')""",
@@ -428,7 +428,7 @@ class AgentStore:
             reclaimed: list[str] = []
             for row in stale:
                 db.execute(
-                    """UPDATE agent_runs SET status='INTERRUPTED', lease_owner=NULL, lease_expires_at=NULL,
+                    """UPDATE agent_runs SET status='INTERRUPTED', lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL,
                        error='Worker lease expired. Use Recover to resume from last checkpoint.', updated_at=?
                        WHERE id=?""",
                     (cutoff, row["id"]),
@@ -836,7 +836,7 @@ class AgentStore:
             return
         if run["lease_token"] != lease_token:
             raise AgentStoreError("Stale worker lease rejected.", 409)
-        if run["lease_expires_at"] is not None and int(run["lease_expires_at"]) <= int(time.time()):
+        if run["lease_expires_at"] is None or int(run["lease_expires_at"]) <= int(time.time()):
             raise AgentStoreError("Worker lease has expired.", 409)
 
     def lookup_task_version(self, owner_id: str, task_id: int) -> int | None:
@@ -1344,13 +1344,21 @@ class AgentStore:
                                VALUES(?,?,?,?,?,?,?,?)""",
                             (run_id, pin["step_id"], owner_id, "complete_task", "owner-approval", _json_dumps(dict(verified)), pin["binding_hash"], now),
                         )
-                        db.execute("UPDATE agent_runs SET steps_completed=steps_completed+1, status='RUNNING', state_version=state_version+1, updated_at=? WHERE id=?", (now, run_id))
+                        cont_token = secrets.token_urlsafe(24)
+                        db.execute(
+                            """UPDATE agent_runs
+                               SET steps_completed=steps_completed+1, status='RUNNING',
+                                   state_version=state_version+1, lease_owner='approval-continuation',
+                                   lease_token=?, lease_expires_at=?, updated_at=?
+                               WHERE id=?""",
+                            (cont_token, now + DEFAULT_LEASE_SECONDS, now, run_id),
+                        )
                         self._append_event(db, run_id, owner_id, "STEP_VERIFIED", {
                             "step_index": step["step_index"],
                             "tool_name": "complete_task",
                             "target_id": verified["id"],
                         })
-                        return "ADVANCED", None
+                        return "ADVANCED", {"lease_token": cont_token}
                 elif pin["tool_name"] == "notify_external_webhook":
                     db.execute("UPDATE agent_approvals SET decision='APPROVED', decided_at=?, decision_reason='owner_approved', idempotency_key=? WHERE token=?", (now, idempotency_key, token))
                     intent_id = str(uuid.uuid4())

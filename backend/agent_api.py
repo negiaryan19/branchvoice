@@ -48,20 +48,27 @@ def get_default_store():
         if _STORE is None or _CACHE_KEY != cache_key:
             from .cloud.postgres_agent_store import PostgresAgentStore
 
-            if _STORE is not None and hasattr(_STORE, "dispose"):
-                _STORE.dispose()
+            # Construct replacement locally so a failed switch preserves the existing cache.
+            new_store = PostgresAgentStore(db_url)
+            new_engine = AgentEngine(new_store)
+            old_store = _STORE
             _CACHE_KEY = cache_key
-            _STORE = PostgresAgentStore(db_url)
-            _ENGINE = AgentEngine(_STORE)
+            _STORE = new_store
+            _ENGINE = new_engine
+            if old_store is not None and hasattr(old_store, "dispose"):
+                old_store.dispose()
         return _STORE
     db_path = storage.current_data() / "agent.sqlite3"
     cache_key = f"sqlite:{db_path}"
     if _STORE is None or _CACHE_KEY != cache_key:
-        if _STORE is not None and hasattr(_STORE, "dispose"):
-            _STORE.dispose()
+        new_store = AgentStore(db_path)
+        new_engine = AgentEngine(new_store)
+        old_store = _STORE
         _CACHE_KEY = cache_key
-        _STORE = AgentStore(db_path)
-        _ENGINE = AgentEngine(_STORE)
+        _STORE = new_store
+        _ENGINE = new_engine
+        if old_store is not None and hasattr(old_store, "dispose"):
+            old_store.dispose()
     return _STORE
 
 
