@@ -1,32 +1,34 @@
-# BranchVoice Durable Persistence Architecture (Phase 4.2 · Milestone A)
+# BranchVoice Durable Persistence & Execution Architecture (Phase 4.2A + 4.2B)
 
-PostgreSQL is the authoritative source of durable execution state for cloud deployments (`migrations/versions/0005_agent_engine.py` + `0006_durable_agent_store.py`). Local SQLite (`AgentStore`) remains supported and independent for single-user desktop workflows.
+PostgreSQL is the authoritative source of durable execution state (`migrations/versions/0005` → `0008`). Redis is transport and best-effort wake-up notification only (`task_ignore_result=True`). Local SQLite (`AgentStore`) remains independent and functional for single-user desktop workflows.
 
 ## Component Map
 
-- **`backend/cloud/agent_states.py`** — Formal execution state machine (`ALL_RUN_TRANSITIONS`, `TERMINAL_RUN_STATES`, `validate_run_transition()`).
-  - Compatibility mapping: `CREATED`/`QUEUED` → `QUEUED`, `WAITING_APPROVAL` → `AWAITING_APPROVAL`, `SUCCEEDED` → `VERIFIED`, `RECONCILIATION_REQUIRED` → `RECONCILING`.
-- **`backend/cloud/postgres_agent_store.py`** — `PostgresAgentStore` (SQLAlchemy 2.0 Core + `psycopg` v3), providing full parity with SQLite `AgentStore` plus durable conversations, messages, tool invocations, checkpoints, error records, and audit events.
-- **`backend/cloud/agent_store.py`** — SQLite `AgentStore` updated with the same database-agnostic orchestration seam (`claim_run_lease`, `save_planned_steps`, `execute_allow_step_tx`, `open_approval_tx`, `decide_approval_tx`, `reconcile_intent_tx`, etc.) and idempotent column upgrades via `PRAGMA table_info`.
-- **`backend/cloud/agent_engine.py`** — Database-agnostic multi-step orchestrator delegating all persistence through the store seam with fencing `lease_token` propagation.
-- **`backend/agent_api.py`** — Selects `PostgresAgentStore` when `DATABASE_URL` uses `postgresql://` or `postgresql+psycopg://` (normalizing plain `postgresql://` to `postgresql+psycopg://`), otherwise defaults to local SQLite `AgentStore`. Disables unauthenticated `POST /api/agent/owners` and anonymous `POST /api/agent/session` bootstrap on PostgreSQL unless `BRANCHVOICE_ALLOW_OPEN_OWNER_REGISTRATION=true`.
-- **Multi-process restart safety:** `PostgresAgentStore.mark_restarted()` defaults to `allow_global_recovery=False` (reclaiming only expired leases), so FastAPI `lifespan` startup in a multi-process deployment never revokes live approvals or active leases belonging to other workers. Global recovery requires `allow_global_recovery=True` after all prior executors have stopped.
+- **`backend/cloud/agent_states.py`** — Formal execution state machine (`ALLOWED_RUN_TRANSITIONS`, `TERMINAL_RUN_STATES`, `validate_run_transition()`).
+- **`backend/cloud/postgres_agent_store.py`** — `PostgresAgentStore` (SQLAlchemy 2.0 Core + `psycopg` v3): owner-scoped queries, `FOR UPDATE` row locking, `state_version` optimistic locking, `lease_token` fencing, `enqueue_outbox()`, `mark_outbox_published()`, `fail_outbox_attempt()`, `requeue_failed_outbox()`, `record_worker_heartbeat()`, `renew_run_lease()`, `schedule_retry_tx()`, `retry_run_tx()`, `run_recovery_sweep()`, idempotent `budget_ledger` keys, and tool/model call limits.
+- **`backend/cloud/celery_app.py`** — JSON-only Celery worker app (`task_serializer="json"`, `accept_content=["json"]`, no pickle) with queues `celery`, `agent`, `recovery`.
+  - Coherent timeout ladder: `DEFAULT_LEASE_SECONDS=30s` (renewed every `10s`) < `task_soft_time_limit=90s` < `task_time_limit=120s` < `visibility_timeout=300s`.
+  - `task_acks_late=True` and `task_reject_on_worker_lost=True` improve crash durability (at-least-once delivery); PostgreSQL leases and idempotent checkpoints prevent duplicate confirmed side effects.
+  - `worker_process_init` disposes inherited SQLAlchemy pools; `worker_ready`/`worker_shutting_down` record real `worker_heartbeats`.
+- **`backend/cloud/agent_tasks.py`** — Real PostgreSQL-backed `branchvoice.agent.execute_run` and `branchvoice.agent.recovery_sweep`. Fails closed with `CloudAgentBackendUnavailableError` when `DATABASE_URL` is empty or non-PostgreSQL. Messages carry only `{run_id, owner_id, topic}` — never prompts, credentials, or sensitive tool arguments.
+- **`backend/cloud/dispatch.py`** — Transactional outbox dispatcher claiming committed `agent_outbox` rows via `FOR UPDATE SKIP LOCKED`, publishing to Redis **strictly outside any open PostgreSQL transaction**, then recording `DELIVERED` or bounded exponential-backoff retry (`FAILED` once `attempts >= max_attempts`). Also continues serving legacy `jobs` rows.
+- **`backend/cloud/supervisor.py`** — Multi-instance-safe recovery supervisor running `run_recovery_sweep()` (`--once` or interval loop) to reclaim expired leases, expired outbox claims, overdue approvals, run deadlines, due `RETRY_SCHEDULED` runs, and stranded `QUEUED` runs, while surfacing `UNKNOWN_OUTCOME` intents and unsettled budget reservations without auto-retrying or auto-releasing them.
+- **`backend/cloud/agent_app.py`** — Dedicated FastAPI entrypoint for Docker Compose (`agent-api` on port `8801`), leaving `backend/main.py`'s loopback-only guard intact.
+- **`backend/cloud/health.py`** — Bounded live probes checking liveness, Docker socket, PostgreSQL connectivity + Alembic head (`0008`), Redis `PING`, real `worker_heartbeats` (`celery`, `dispatcher`, `supervisor`), task registration, and `agent_outbox` backlog without leaking credentials or URLs.
 
-## Database Migration `0006_durable_agent_store.py`
+## Database Migrations (`0006` → `0007` → `0008`)
 
-Revises `0005` (`0001 -> 0005 -> 0006`) without modifying previously applied migrations.
-
-### Key Schema Guarantees
-1. **DB-level tenant isolation (partial across legacy `0005` tables):** Migration `0006` adds composite `UNIQUE (id, owner_id)` on `agent_runs`, `agent_steps`, and `agent_conversations`, and enforces composite foreign keys `(run_id, owner_id)`, `(step_id, owner_id)`, and `(conversation_id, owner_id)` on all **new** Milestone A child tables (`agent_conversation_messages`, `agent_tool_invocations`, `agent_checkpoints`, `agent_error_records`, `agent_audit_events`, and `agent_runs.conversation_id`). Existing `0005` child tables (`agent_steps`, `agent_events`, `agent_approvals`, `agent_receipts`, `budget_ledger`, `provider_intents`, `agent_outbox`) retain their separate `owner_id` and parent foreign keys from migration `0005` and rely on application-layer owner scoping until a follow-up migration replaces those constraints.
-2. **Optimistic locking & stale-worker fencing:** `agent_runs` adds `state_version` (monotonic integer), `lease_token` (fencing token verified on every worker write), `transition_reason`, `attempt_count`, `retry_at`, and `conversation_id`.
-3. **Full approval snapshot immutability:** `agent_approvals` adds `target_title`, `policy_version`, `resource_version`, `decision_reason`, and `idempotency_key` (`UNIQUE (owner_id, idempotency_key)`). Trigger `prevent_agent_approval_mutation()` rejects mutation of every snapshot field (even while `PENDING`) and blocks any update once `OLD.decision <> 'PENDING'`.
-4. **Monotonic event cursor safety:** Writers lock the parent `agent_runs` row (`SELECT ... FOR UPDATE`) before allocating `agent_events.event_id`, ensuring same-run transactions commit in cursor order.
-5. **Fixed-point budget accounting:** `numeric(14,6)` columns in PostgreSQL convert cleanly to/from integer micro-USD (`1 USD = 1_000_000 micros`) with `SELECT ... FOR UPDATE` on `agent_runs`.
-6. **External write reconciliation:** `provider_intents` persists intent before dispatch; uncertain outcomes move to `UNKNOWN_OUTCOME` / `RECONCILING` and block blind retry. PostgreSQL transactions never claim atomicity with third-party HTTP APIs.
+1. **`0006_durable_agent_store.py`** — Added conversations, messages, tool invocations, checkpoints, error records, audit events, optimistic `state_version`, `lease_token`, full approval immutability trigger, and composite FKs on new `0006` tables.
+2. **`0007_legacy_composite_tenant_fks.py`** — Audits all 7 legacy `0005` tables (`agent_steps`, `agent_events`, `agent_approvals`, `agent_receipts`, `budget_ledger`, `provider_intents`, `agent_outbox`) and aborts with diagnostics if any cross-owner or cross-run rows exist; adds `uq_agent_steps_id_run_owner`; enforces composite `(run_id, owner_id)` and `(step_id, run_id, owner_id)` FKs via `NOT VALID` → `VALIDATE CONSTRAINT`; drops redundant single-column parent FKs.
+3. **`0008_durable_execution_runtime.py`** — Adds `agent_runs` (`deadline_at`, `max_attempts`, `tool_calls_used`, `max_tool_calls`, `model_calls_used`, `max_model_calls`, `ix_agent_runs_recovery`), `agent_outbox.published_at` + `ix_agent_outbox_failed`, `budget_ledger.idempotency_key` (`uq_budget_ledger_owner_idem`), and `worker_heartbeats`.
 
 ### Rollback Behavior
-- `alembic downgrade 0005`: Drops outbox readiness columns, restores the `0005` approval trigger body and drops Milestone A approval columns, drops `agent_audit_events`, `agent_error_records`, `agent_checkpoints`, `agent_tool_invocations`, `agent_conversation_messages`, converts any `RETRY_SCHEDULED`/`CANCELLATION_REQUESTED`/`TIMED_OUT` rows to `INTERRUPTED`, restores `0005` `agent_runs.status` CHECK constraint, drops new `agent_runs` columns, drops `agent_conversations`, and drops composite unique keys.
-- Run rollback only on disposable databases or after taking a verified backup; dropping new tables deletes Milestone A history rows.
+- `alembic downgrade 0007`: drops `worker_heartbeats`, budget idempotency column/constraint, outbox `published_at`/index, and `agent_runs` Phase 4.2B columns/index.
+- `alembic downgrade 0006`: restores legacy single-column `ON DELETE CASCADE` FKs across the 7 legacy `0005` tables, drops composite FKs, and drops `uq_agent_steps_id_run_owner`.
+- `alembic downgrade 0005`: reverses `0006` (drops Milestone A history tables).
+- Always run downgrades only on disposable databases or after taking a verified backup.
 
-## Scope Boundary (Milestone B Pending)
-- Live Redis + Celery worker execution, transactional outbox dispatcher loop, lease heartbeat/reclaim daemon, and multi-container Docker failure-injection demos belong to **Milestone B**. `backend/cloud/agent_tasks.py` intentionally remains fail-closed (`CloudAgentBackendUnavailableError`) in Milestone A.
+## Known Boundaries
+- **Database fencing vs third-party HTTP:** `lease_token` fencing rejects stale workers inside PostgreSQL, but cannot retract an external HTTP request already transmitted before a worker stalled.
+- **Mock provider vs live services:** Integration tests use a deterministic persistent-ledger mock external provider; real third-party idempotency guarantees vary by provider.
+- **Local AI / zero-cost demo compatibility:** Default local mode uses deterministic `rules` (`$0` API cost). Future Ollama / local Whisper adapters plug cleanly into the planner and `pricing.py` seam without changing execution durability or policy gates.
