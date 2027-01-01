@@ -151,7 +151,10 @@ class AgentEngine:
         max_steps: int = 5,
         idempotency_key: str | None = None,
         conversation_id: str | None = None,
+        deadline_seconds: int | None = None,
+        max_attempts: int = 3,
         worker_id: str = "local-worker",
+        enqueue_only: bool = False,
     ) -> dict[str, Any]:
         if router_mode == "claude":
             model_name = os.getenv("BRANCHVOICE_CLAUDE_MODEL", "claude-haiku-4-5")
@@ -174,14 +177,25 @@ class AgentEngine:
             if not hasattr(self.store, "create_conversation"):
                 raise AgentStoreError("Conversation persistence requires PostgreSQL AgentStore.", 501)
             create_kwargs["conversation_id"] = conversation_id
+        if hasattr(self.store, "run_recovery_sweep"):
+            create_kwargs["deadline_seconds"] = deadline_seconds
+            create_kwargs["max_attempts"] = max_attempts
         run, replayed = self.store.create_run(**create_kwargs)
-        if not replayed:
+        if not replayed and not enqueue_only:
             self.execute_run(owner_id, run["id"], worker_id=worker_id)
         bundle = self.store.get_run_bundle(owner_id, run["id"])
         bundle["idempotent_replay"] = replayed
         return bundle
 
-    def _plan_with_claude(self, owner_id: str, run_id: str, prompt: str) -> list[dict[str, Any]]:
+    def _plan_with_claude(
+        self,
+        owner_id: str,
+        run_id: str,
+        prompt: str,
+        *,
+        lease_token: str | None = None,
+        attempt_scope: str = "1",
+    ) -> list[dict[str, Any]]:
         import anthropic
 
         if not os.getenv("ANTHROPIC_API_KEY"):
@@ -192,7 +206,17 @@ class AgentEngine:
         except PricingError as exc:
             raise AgentStoreError(str(exc), 503) from exc
 
-        reserved = self.store.reserve_budget(owner_id, run_id, model_name, worst, "Pre-call planning reservation")
+        if hasattr(self.store, "increment_model_call"):
+            self.store.increment_model_call(owner_id, run_id, lease_token=lease_token)
+        reserve_kwargs: dict[str, Any] = {}
+        settle_kwargs: dict[str, Any] = {}
+        release_kwargs: dict[str, Any] = {}
+        if hasattr(self.store, "run_recovery_sweep"):
+            # Attempt-scoped keys ensure a manual retry after APIError gets a fresh reservation & settlement.
+            reserve_kwargs["idempotency_key"] = f"plan-reserve:{run_id}:{attempt_scope}"
+            settle_kwargs["idempotency_key"] = f"plan-settle:{run_id}:{attempt_scope}"
+            release_kwargs["idempotency_key"] = f"plan-release:{run_id}:{attempt_scope}"
+        reserved = self.store.reserve_budget(owner_id, run_id, model_name, worst, "Pre-call planning reservation", **reserve_kwargs)
         try:
             tools_payload = [
                 {
@@ -216,26 +240,36 @@ class AgentEngine:
                     tool_choice={"type": "auto"},
                 )
         except anthropic.APIError as exc:
-            self.store.release_budget(owner_id, run_id, model_name, reserved, f"Released after API error: {type(exc).__name__}")
+            self.store.release_budget(owner_id, run_id, model_name, reserved, f"Released after API error: {type(exc).__name__}", **release_kwargs)
             raise AgentStoreError(f"Claude planning failed ({type(exc).__name__}). No action executed.", 502) from exc
 
         usage = getattr(response, "usage", None)
         in_tok = int(getattr(usage, "input_tokens", 0) or 0)
         out_tok = int(getattr(usage, "output_tokens", 0) or 0)
         actual = compute_actual_cost_usd(model_name, in_tok, out_tok)
-        self.store.settle_budget(owner_id, run_id, model_name, reserved, actual, in_tok, out_tok, "Claude planning settled")
+        self.store.settle_budget(owner_id, run_id, model_name, reserved, actual, in_tok, out_tok, "Claude planning settled", **settle_kwargs)
         calls = [block for block in response.content if block.type == "tool_use"]
         if not calls:
             return [{"tool_name": "unsupported_command", "args": {}, "untrusted_source": False}]
         return [{"tool_name": c.name, "args": dict(c.input), "untrusted_source": False} for c in calls]
 
-    def execute_run(self, owner_id: str, run_id: str, worker_id: str = "local-worker") -> dict[str, Any]:
-        claim = self.store.claim_run_lease(owner_id, run_id, worker_id, DEFAULT_LEASE_SECONDS)
+    def execute_run(
+        self,
+        owner_id: str,
+        run_id: str,
+        worker_id: str = "local-worker",
+        *,
+        lease_seconds: int = DEFAULT_LEASE_SECONDS,
+        on_lease_acquired: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        claim = self.store.claim_run_lease(owner_id, run_id, worker_id, lease_seconds)
         if claim["skip"]:
             return self.store.get_run_bundle(owner_id, run_id)
         run = claim["run"]
         existing_steps = claim["steps"]
         lease_token = claim["lease_token"]
+        if on_lease_acquired is not None:
+            on_lease_acquired(lease_token)
         router_mode = run["router_mode"]
         prompt = run["prompt"]
         max_steps = run["max_steps"]
@@ -244,7 +278,10 @@ class AgentEngine:
         if not existing_steps:
             try:
                 if router_mode == "claude":
-                    proposed = self._plan_with_claude(owner_id, run_id, prompt)
+                    attempt_scope = f"{run.get('state_version', 1)}-{run.get('attempt_count', 1)}"
+                    proposed = self._plan_with_claude(
+                        owner_id, run_id, prompt, lease_token=lease_token, attempt_scope=attempt_scope
+                    )
                 else:
                     proposed = _plan_offline(prompt, self.registry)
             except AgentStoreError as exc:
@@ -363,6 +400,8 @@ class AgentEngine:
                 return self.store.get_run_bundle(owner_id, run_id)
 
             try:
+                if hasattr(self.store, "increment_tool_call"):
+                    self.store.increment_tool_call(owner_id, run_id, lease_token=lease_token)
                 self._execute_allow_step(owner_id, run_id, step, args, lease_token=lease_token)
             except AgentStoreError as exc:
                 self._fail_run(owner_id, run_id, exc.detail, lease_token=lease_token)
@@ -385,11 +424,15 @@ class AgentEngine:
         decision: str,
         *,
         idempotency_key: str | None = None,
+        enqueue_continuation: bool = False,
     ) -> dict[str, Any]:
+        tx_kwargs: dict[str, Any] = {"idempotency_key": idempotency_key}
+        if hasattr(self.store, "run_recovery_sweep"):
+            tx_kwargs["enqueue_continuation"] = enqueue_continuation
         action, meta = self.store.decide_approval_tx(
-            owner_id, run_id, token, decision, idempotency_key=idempotency_key
+            owner_id, run_id, token, decision, **tx_kwargs
         )
-        if action in ("CANCELLED", "REPLAYED"):
+        if action in ("CANCELLED", "REPLAYED", "QUEUED_CONTINUATION"):
             bundle = self.store.get_run_bundle(owner_id, run_id)
             if action == "REPLAYED":
                 bundle["idempotent_replay"] = True
@@ -415,6 +458,16 @@ class AgentEngine:
                 f"Provider timed out after dispatch ({exc}). Reconcile before retry.",
             )
             return
+        if outcome.get("status") == "UNKNOWN_OUTCOME":
+            self.store.mark_intent_unknown_and_reconciling(
+                owner_id,
+                run_id,
+                step_id,
+                intent["id"],
+                intent["provider_idempotency_key"],
+                outcome.get("detail", "External write outcome unknown. Reconcile before retry."),
+            )
+            return
         status = self.store.finish_external_dispatch(owner_id, run_id, step_id, intent, binding_hash, outcome)
         if status == "CONFIRMED":
             self._advance_steps(owner_id, run_id)
@@ -429,9 +482,34 @@ class AgentEngine:
         self.store.pause_run_tx(owner_id, run_id)
         return self.store.get_run_bundle(owner_id, run_id)
 
-    def resume_run(self, owner_id: str, run_id: str) -> dict[str, Any]:
-        self.store.resume_run_tx(owner_id, run_id)
+    def resume_run(self, owner_id: str, run_id: str, *, enqueue_continuation: bool = False) -> dict[str, Any]:
+        if hasattr(self.store, "run_recovery_sweep"):
+            self.store.resume_run_tx(owner_id, run_id, enqueue_continuation=enqueue_continuation)
+        else:
+            self.store.resume_run_tx(owner_id, run_id)
+        if enqueue_continuation:
+            return self.store.get_run_bundle(owner_id, run_id)
         return self.execute_run(owner_id, run_id, worker_id="recovery-worker")
+
+    def retry_run(
+        self,
+        owner_id: str,
+        run_id: str,
+        *,
+        enqueue_continuation: bool = True,
+        deadline_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        if not hasattr(self.store, "retry_run_tx"):
+            raise AgentStoreError("Manual retry requires PostgreSQL AgentStore.", 501)
+        self.store.retry_run_tx(
+            owner_id,
+            run_id,
+            enqueue_continuation=enqueue_continuation,
+            deadline_seconds=deadline_seconds,
+        )
+        if not enqueue_continuation:
+            return self.execute_run(owner_id, run_id, worker_id="retry-worker")
+        return self.store.get_run_bundle(owner_id, run_id)
 
     def cancel_run(self, owner_id: str, run_id: str) -> dict[str, Any]:
         self.store.cancel_run_tx(owner_id, run_id)
