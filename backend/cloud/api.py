@@ -31,6 +31,7 @@ from .db import (
     get_execution_receipt,
     get_job_approval,
 )
+from .migrations_meta import is_expected_migration
 from .voice import build_voice_intent
 
 logger = logging.getLogger(__name__)
@@ -143,7 +144,8 @@ def health():
 
 def check_schema():
     with engine.connect() as conn:
-        return conn.scalar(text("SELECT version_num FROM alembic_version")) == "0004"
+        ok, _current = is_expected_migration(conn)
+        return ok
 
 
 @app.get("/api/v1/ready")

@@ -102,6 +102,23 @@ services:
     stop_grace_period: 30s
     command: celery -A backend.cloud.celery_app:app worker -l INFO -Q celery,agent,recovery --concurrency=2
 
+  frontend:
+    image: branchvoice-frontend:dev
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      target: runtime
+    depends_on:
+      agent-api: {condition: service_healthy}
+      cloud-api: {condition: service_started}
+    ports: ["127.0.0.1:8080:80"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   cloud-test:
     <<: *cloud
     restart: "no"

@@ -3,6 +3,8 @@ import {
   AlertCircle,
   CheckCircle2,
   CornerDownLeft,
+  KeyRound,
+  LogOut,
   Mic,
   Pause,
   Play,
@@ -12,16 +14,22 @@ import {
   XCircle,
 } from 'lucide-react'
 import {
+  WorkspaceApiError,
+  checkAgentSession,
   controlAgentRun,
   createAgentRun,
+  createAgentTask,
   decideAgentApproval,
   ensureAgentSession,
   fetchAgentRun,
   fetchAgentRuns,
   fetchAgentStatus,
+  fetchAgentTasks,
+  logoutAgentSession,
   newRequestId,
   reconcileAgentIntent,
 } from '../api'
+import type { AgentSessionInfo, AgentTaskItem } from '../api'
 import type {
   AgentRun,
   AgentRunBundle,
@@ -53,9 +61,20 @@ const STATUS_BADGE: Record<string, string> = {
   CANCELLED: '',
 }
 
-export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
+export function AgentView({
+  defaultLang,
+  onSessionChange,
+}: {
+  defaultLang: SpeechLang
+  onSessionChange?: (session: AgentSessionInfo | null) => void
+}) {
   const [status, setStatus] = useState<AgentStatusResponse | null>(null)
+  const [session, setSession] = useState<AgentSessionInfo | null>(null)
+  const [authChecked, setAuthChecked] = useState(false)
+  const [tokenInput, setTokenInput] = useState('')
   const [runs, setRuns] = useState<AgentRun[]>([])
+  const [agentTasks, setAgentTasks] = useState<AgentTaskItem[]>([])
+  const [newTaskTitle, setNewTaskTitle] = useState('')
   const [active, setActive] = useState<AgentRunBundle | null>(null)
   const [prompt, setPrompt] = useState('')
   const [source, setSource] = useState<InputSource>('text')
@@ -71,6 +90,10 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
   const focusedApprovalRef = useRef<string | null>(null)
   const retryRef = useRef<{ key: string; prompt: string; source: InputSource } | null>(null)
   const cursorRef = useRef(0)
+  const sessionGenRef = useRef(0)
+  const onSessionChangeRef = useRef(onSessionChange)
+  onSessionChangeRef.current = onSessionChange
+  const isDurablePg = status?.backend === 'postgres-durable'
 
   const voice = useVoiceInput(transcript => {
     setPrompt(transcript)
@@ -79,37 +102,171 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
     setNotice('Transcript ready. Edit if needed, then press Run.')
   })
 
-  const loadRuns = useCallback(async () => {
+  const clearSessionState = useCallback((message: string) => {
+    sessionGenRef.current += 1
+    voice.cancel()
+    retryRef.current = null
+    setSession(null)
+    onSessionChangeRef.current?.(null)
+    setActive(null)
+    setRuns([])
+    setAgentTasks([])
+    setTokenInput('')
+    setNewTaskTitle('')
+    setPrompt('')
+    setSource('text')
+    setAuthChecked(true)
+    setNotice(message)
+  }, [voice.cancel])
+
+  const loadRuns = useCallback(async (gen: number = sessionGenRef.current) => {
     const data = await fetchAgentRuns()
+    if (gen !== sessionGenRef.current) return []
     setRuns(data.runs)
     return data.runs
   }, [])
 
+  const loadTasks = useCallback(async (gen: number = sessionGenRef.current) => {
+    const data = await fetchAgentTasks()
+    if (gen !== sessionGenRef.current) return []
+    setAgentTasks(data.tasks)
+    return data.tasks
+  }, [])
+
+  const hydrateAuthenticated = useCallback(async (
+    mountedCheck: () => boolean = () => true,
+    gen: number = sessionGenRef.current,
+  ) => {
+    const [st, list, taskList] = await Promise.all([
+      fetchAgentStatus(),
+      fetchAgentRuns(),
+      fetchAgentTasks().catch(() => ({ tasks: [] as AgentTaskItem[] })),
+    ])
+    if (!mountedCheck() || gen !== sessionGenRef.current) return
+    setStatus(st)
+    setRuns(list.runs)
+    setAgentTasks(taskList.tasks)
+    if (list.runs.length > 0) {
+      const bundle = await fetchAgentRun(list.runs[0].id)
+      if (mountedCheck() && gen === sessionGenRef.current) {
+        setActive(prev => prev ?? bundle)
+      }
+    }
+  }, [])
+
   useEffect(() => {
     let mounted = true
+    const gen = sessionGenRef.current
     ;(async () => {
       try {
-        await ensureAgentSession()
-        const [st, list] = await Promise.all([fetchAgentStatus(), fetchAgentRuns()])
-        if (!mounted) return
+        const st = await fetchAgentStatus()
+        if (!mounted || gen !== sessionGenRef.current) return
         setStatus(st)
-        setRuns(list.runs)
-        if (list.runs.length > 0 && !active) {
-          const bundle = await fetchAgentRun(list.runs[0].id)
-          if (mounted) setActive(bundle)
+        let current = await checkAgentSession()
+        if (!mounted || gen !== sessionGenRef.current) return
+        if (!current && st.backend !== 'postgres-durable') {
+          current = await ensureAgentSession()
+        }
+        if (!mounted || gen !== sessionGenRef.current) return
+        setSession(current)
+        onSessionChangeRef.current?.(current)
+        if (current) {
+          await hydrateAuthenticated(() => mounted, gen)
         }
       } catch (err) {
-        if (mounted) setError(err instanceof Error ? err.message : 'Agent runtime unavailable.')
+        if (mounted && gen === sessionGenRef.current) {
+          setError(err instanceof Error ? err.message : 'Agent runtime unavailable.')
+        }
+      } finally {
+        if (mounted && gen === sessionGenRef.current) setAuthChecked(true)
       }
     })()
     return () => {
       mounted = false
     }
-  }, [])
+  }, [hydrateAuthenticated])
 
-  // Subscribe to real SSE event cursor with bounded reconnect backoff on transient failure.
+  async function handleSignIn() {
+    const raw = tokenInput.trim()
+    if (!raw || busy) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    const gen = ++sessionGenRef.current
+    try {
+      const info = await ensureAgentSession(raw)
+      if (gen !== sessionGenRef.current) return
+      setTokenInput('')
+      setActive(null)
+      setRuns([])
+      setAgentTasks([])
+      setNewTaskTitle('')
+      setPrompt('')
+      setSource('text')
+      setSession(info)
+      onSessionChangeRef.current?.(info)
+      setNotice(`Signed in as ${info.username}.`)
+      await hydrateAuthenticated(() => true, gen)
+    } catch (err) {
+      if (gen === sessionGenRef.current) {
+        setError(err instanceof Error ? err.message : 'Sign-in failed.')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleLogout() {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      await logoutAgentSession()
+      clearSessionState('Signed out and session revoked.')
+    } catch (err) {
+      if (err instanceof WorkspaceApiError && err.info.status === 401) {
+        clearSessionState('Session was already expired or revoked.')
+      } else {
+        setError(
+          err instanceof Error
+            ? `Could not confirm sign-out: ${err.message} Retry Sign out to revoke your session.`
+            : 'Could not confirm sign-out with the server. Retry Sign out to revoke your session.',
+        )
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleCreateTask() {
+    const title = newTaskTitle.trim()
+    if (!title || busy) return
+    const gen = sessionGenRef.current
+    setBusy(true)
+    setError('')
+    try {
+      const { task } = await createAgentTask(title)
+      if (gen !== sessionGenRef.current) return
+      setNewTaskTitle('')
+      setAgentTasks(prev => (
+        prev.some(t => t.id === task.id)
+          ? prev.map(t => (t.id === task.id ? task : t))
+          : [...prev, task]
+      ))
+      setNotice(`Created task #${task.id} · ${task.title}.`)
+    } catch (err) {
+      if (gen === sessionGenRef.current) {
+        setError(err instanceof Error ? err.message : 'Could not create task.')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Subscribe to real SSE event cursor with clean rollover and bounded error backoff.
   useEffect(() => {
-    if (!active) {
+    if (!active || !session) {
       setSseState('idle')
       return
     }
@@ -119,17 +276,32 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
       return
     }
     cursorRef.current = active.events.at(-1)?.event_id ?? 0
-    let stopped = false
+    const gen = sessionGenRef.current
+    let disposed = false
+    let streamEnded = false
     let attempts = 0
     let timer: ReturnType<typeof setTimeout> | null = null
     let currentSource: EventSource | null = null
 
+    const refreshActiveRun = () => {
+      void fetchAgentRun(runId).then(bundle => {
+        if (disposed || gen !== sessionGenRef.current) return
+        setActive(bundle)
+        if (bundle.run.status === 'VERIFIED') {
+          setNotice(prev => (prev.includes('queued') ? '' : prev))
+        }
+      }).catch(() => {})
+      void loadRuns(gen).catch(() => {})
+      void loadTasks(gen).catch(() => {})
+    }
+
     const connect = () => {
-      if (stopped) return
+      if (disposed || streamEnded || gen !== sessionGenRef.current) return
       const es = new EventSource(`/api/agent/runs/${runId}/events?cursor=${cursorRef.current}`)
       currentSource = es
       setSseState(attempts === 0 ? 'live' : 'reconnecting')
       es.addEventListener('agent', evt => {
+        if (disposed || streamEnded || gen !== sessionGenRef.current) return
         attempts = 0
         try {
           const parsed = JSON.parse((evt as MessageEvent).data) as { event_id?: number }
@@ -140,17 +312,43 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
           // ignore malformed event metadata
         }
         setSseState('live')
-        void fetchAgentRun(runId).then(setActive).catch(() => {})
-        void loadRuns().catch(() => {})
+        refreshActiveRun()
       })
-      es.addEventListener('end', () => {
-        stopped = true
+      es.addEventListener('rollover', evt => {
+        if (disposed || streamEnded || gen !== sessionGenRef.current) return
+        attempts = 0
+        try {
+          const parsed = JSON.parse((evt as MessageEvent).data) as { cursor?: number }
+          if (typeof parsed.cursor === 'number') {
+            cursorRef.current = Math.max(cursorRef.current, parsed.cursor)
+          }
+        } catch {
+          // ignore malformed rollover metadata
+        }
+        es.close()
+        if (!disposed && !streamEnded && gen === sessionGenRef.current) {
+          timer = setTimeout(connect, 100)
+        }
+      })
+      es.addEventListener('end', evt => {
+        if (disposed || gen !== sessionGenRef.current) return
+        streamEnded = true
         es.close()
         setSseState('idle')
+        try {
+          const parsed = JSON.parse((evt as MessageEvent).data) as { status?: string }
+          if (parsed.status === 'UNAUTHENTICATED') {
+            clearSessionState('Session expired or was revoked. Please sign in again.')
+            return
+          }
+        } catch {
+          // ignore malformed end payload
+        }
+        refreshActiveRun()
       })
       es.onerror = () => {
         es.close()
-        if (stopped) return
+        if (disposed || streamEnded || gen !== sessionGenRef.current) return
         attempts += 1
         if (attempts > 3) {
           setSseState('disconnected')
@@ -164,11 +362,12 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
 
     connect()
     return () => {
-      stopped = true
+      disposed = true
+      streamEnded = true
       if (timer) clearTimeout(timer)
       currentSource?.close()
     }
-  }, [active?.run.id, active?.run.status, loadRuns, sseNonce])
+  }, [active?.run.id, active?.run.status, session, loadRuns, loadTasks, clearSessionState, sseNonce])
 
   // Safe default focus on Reject whenever a pending approval appears.
   const pendingApproval = active?.approvals.find(a => a.decision === 'PENDING') ?? null
@@ -197,6 +396,7 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
     setBusy(true)
     setError('')
     setNotice('')
+    const gen = sessionGenRef.current
     try {
       const bundle = await createAgentRun({
         prompt: trimmed,
@@ -207,26 +407,33 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
         max_steps: 5,
         idempotency_key: idempotencyKey,
       })
+      if (gen !== sessionGenRef.current) return
       retryRef.current = null
       setActive(bundle)
       setPrompt('')
       setSource('text')
-      await loadRuns()
+      await Promise.all([loadRuns(gen), loadTasks(gen).catch(() => [])])
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Agent run failed.')
+      if (gen === sessionGenRef.current) {
+        setError(err instanceof Error ? err.message : 'Agent run failed.')
+      }
     } finally {
       setBusy(false)
     }
   }
 
   async function selectRun(runId: string) {
+    const gen = sessionGenRef.current
     setBusy(true)
     setError('')
     try {
       const bundle = await fetchAgentRun(runId)
+      if (gen !== sessionGenRef.current) return
       setActive(bundle)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load run.')
+      if (gen === sessionGenRef.current) {
+        setError(err instanceof Error ? err.message : 'Could not load run.')
+      }
     } finally {
       setBusy(false)
     }
@@ -234,10 +441,12 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
 
   async function handleApproval(decision: 'APPROVED' | 'REJECTED') {
     if (!active || !pendingApproval || busy) return
+    const gen = sessionGenRef.current
     setBusy(true)
     setError('')
     try {
       const bundle = await decideAgentApproval(active.run.id, pendingApproval.token, decision)
+      if (gen !== sessionGenRef.current) return
       setActive(bundle)
       if (decision === 'REJECTED') {
         setNotice('Rejected. No state changed.')
@@ -250,9 +459,11 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
       } else {
         setNotice(`Approval recorded; current status: ${bundle.run.status}.`)
       }
-      await loadRuns()
+      await Promise.all([loadRuns(gen), loadTasks(gen).catch(() => [])])
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Approval failed.')
+      if (gen === sessionGenRef.current) {
+        setError(err instanceof Error ? err.message : 'Approval failed.')
+      }
     } finally {
       setBusy(false)
     }
@@ -260,14 +471,18 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
 
   async function handleControl(action: 'pause' | 'resume' | 'cancel') {
     if (!active || busy) return
+    const gen = sessionGenRef.current
     setBusy(true)
     setError('')
     try {
       const bundle = await controlAgentRun(active.run.id, action)
+      if (gen !== sessionGenRef.current) return
       setActive(bundle)
-      await loadRuns()
+      await loadRuns(gen)
     } catch (err) {
-      setError(err instanceof Error ? err.message : `Could not ${action} run.`)
+      if (gen === sessionGenRef.current) {
+        setError(err instanceof Error ? err.message : `Could not ${action} run.`)
+      }
     } finally {
       setBusy(false)
     }
@@ -275,14 +490,18 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
 
   async function handleReconcile(intentId: string, confirmed: boolean) {
     if (!active || busy) return
+    const gen = sessionGenRef.current
     setBusy(true)
     setError('')
     try {
       const bundle = await reconcileAgentIntent(active.run.id, intentId, confirmed)
+      if (gen !== sessionGenRef.current) return
       setActive(bundle)
-      await loadRuns()
+      await loadRuns(gen)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Reconciliation failed.')
+      if (gen === sessionGenRef.current) {
+        setError(err instanceof Error ? err.message : 'Reconciliation failed.')
+      }
     } finally {
       setBusy(false)
     }
@@ -291,6 +510,76 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
   const budgetPct = active && active.run.budget_cap_usd > 0
     ? Math.min(100, ((active.run.settled_usd + active.run.reserved_usd) / active.run.budget_cap_usd) * 100)
     : 0
+
+  if (authChecked && !session && isDurablePg) {
+    return (
+      <div className="bv-settings-grid">
+        <div className="bv-agent-status-bar">
+          <span className="bv-mode-pill">
+            <span className="bv-mode-dot" aria-hidden="true" />
+            <span>{status ? `${status.backend} · ${status.tools.length} allowlisted tools` : 'Connecting…'}</span>
+          </span>
+          <span className="bv-small">
+            Cloud stack: {status?.cloud_stack ?? 'checking'} · Mode: {status?.execution_mode ?? 'inline'} · Schema: {status?.postgres_migration ?? '0008'}
+          </span>
+        </div>
+
+        <form
+          id="bv-owner-signin-card"
+          className="bv-card bv-card-pad"
+          style={{ maxWidth: 520 }}
+          onSubmit={e => {
+            e.preventDefault()
+            void handleSignIn()
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+            <KeyRound size={18} aria-hidden="true" />
+            <h2 className="bv-h2" style={{ margin: 0 }}>Owner sign in required</h2>
+          </div>
+          <p className="bv-small" style={{ marginTop: 0 }}>
+            Anonymous session creation is disabled in PostgreSQL mode. Paste a session token provisioned by{' '}
+            <code className="mono">python -m backend.cloud.owner_cli issue-session --username &lt;name&gt;</code>.
+            Tokens are exchanged for an HttpOnly cookie and are never stored in localStorage or URLs.
+          </p>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
+            <input
+              id="bv-owner-token-input"
+              type="password"
+              autoComplete="off"
+              className="bv-input"
+              style={{ flex: '1 1 260px', minWidth: 200 }}
+              placeholder="Paste owner session token"
+              value={tokenInput}
+              disabled={busy}
+              onChange={e => setTokenInput(e.target.value)}
+            />
+            <button
+              id="bv-owner-signin-btn"
+              type="submit"
+              className="bv-btn bv-btn-primary"
+              disabled={busy || !tokenInput.trim()}
+            >
+              {busy ? 'Signing in…' : 'Sign in'}
+            </button>
+          </div>
+          {error && (
+            <div className="bv-banner error" role="alert" style={{ marginTop: 12 }}>
+              <div className="bv-banner-body">
+                <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+                <span>{error}</span>
+              </div>
+            </div>
+          )}
+          {notice && (
+            <div className="bv-banner ok" role="status" style={{ marginTop: 12 }}>
+              <span>{notice}</span>
+            </div>
+          )}
+        </form>
+      </div>
+    )
+  }
 
   return (
     <div className="bv-agent-layout">
@@ -342,17 +631,88 @@ export function AgentView({ defaultLang }: { defaultLang: SpeechLang }) {
             <span className="bv-mode-dot" aria-hidden="true" />
             <span>{status ? `${status.backend} · ${status.tools.length} allowlisted tools` : 'Connecting…'}</span>
           </span>
-          <span className="bv-small">
-            Cloud stack: {status?.cloud_stack ?? 'checking'} · Mode: {status?.execution_mode ?? 'inline'} · Schema: {status?.postgres_migration ?? '0008'}
-            {status?.dependencies?.workers
-              ? ` · Workers: ${status.dependencies.workers.celery_online} celery / ${status.dependencies.workers.dispatcher_online} disp`
-              : ''}
-            {status?.dependencies?.outbox
-              ? ` · Outbox: ${status.dependencies.outbox.pending} pending`
-              : ''}
-            {status?.cloud_reasons?.length ? ` (${status.cloud_reasons.slice(0, 2).join(', ')})` : ''}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span className="bv-small">
+              Cloud stack: {status?.cloud_stack ?? 'checking'} · Mode: {status?.execution_mode ?? 'inline'} · Schema: {status?.postgres_migration ?? '0008'}
+              {status?.dependencies?.workers
+                ? ` · Workers: ${status.dependencies.workers.celery_online} celery / ${status.dependencies.workers.dispatcher_online} disp`
+                : ''}
+              {status?.dependencies?.outbox
+                ? ` · Outbox: ${status.dependencies.outbox.pending} pending`
+                : ''}
+              {status?.cloud_reasons?.length ? ` (${status.cloud_reasons.slice(0, 2).join(', ')})` : ''}
+            </span>
+            {session && (
+              <span className="bv-small" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <strong id="bv-owner-username">@{session.username}</strong>
+                {isDurablePg && (
+                  <button
+                    id="bv-owner-logout-btn"
+                    type="button"
+                    className="bv-btn bv-btn-compact bv-btn-ghost"
+                    disabled={busy}
+                    onClick={() => void handleLogout()}
+                  >
+                    <LogOut size={14} aria-hidden="true" />
+                    <span>Sign out</span>
+                  </button>
+                )}
+              </span>
+            )}
+          </div>
         </div>
+
+        {session && isDurablePg && (
+          <section className="bv-card bv-card-pad" aria-label="Owner tasks" style={{ marginBottom: 14 }}>
+            <div className="bv-section-head" style={{ marginBottom: 8 }}>
+              <h2 className="bv-h2" style={{ fontSize: 15, margin: 0 }}>
+                Owner tasks ({agentTasks.filter(t => t.status === 'open').length} open)
+              </h2>
+            </div>
+            <form
+              style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: agentTasks.length ? 10 : 0 }}
+              onSubmit={e => {
+                e.preventDefault()
+                void handleCreateTask()
+              }}
+            >
+              <input
+                id="bv-agent-task-input"
+                type="text"
+                className="bv-input"
+                style={{ flex: '1 1 220px', minHeight: 36 }}
+                maxLength={160}
+                placeholder="New task title"
+                value={newTaskTitle}
+                disabled={busy}
+                onChange={e => setNewTaskTitle(e.target.value)}
+              />
+              <button
+                id="bv-agent-task-add-btn"
+                type="submit"
+                className="bv-btn bv-btn-compact"
+                disabled={busy || !newTaskTitle.trim()}
+              >
+                <Plus size={14} aria-hidden="true" />
+                <span>Add task</span>
+              </button>
+            </form>
+            {agentTasks.length > 0 && (
+              <div className="bv-choice-list" id="bv-agent-task-list">
+                {agentTasks.map(t => (
+                  <div key={t.id} className="bv-diff-row" style={{ borderTop: '1px solid var(--border)', paddingTop: 6 }}>
+                    <span className="bv-small">
+                      <strong className="mono">#{t.id}</strong> · {t.title}
+                    </span>
+                    <span className={`bv-status-text ${t.status === 'completed' ? 'ok' : ''}`}>
+                      {t.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
 
         <form
           className="bv-composer"

@@ -166,11 +166,68 @@ export async function runEvalCase(payload: {
 }
 
 // ---------- Phase 4 Durable Agent API ----------
-export async function ensureAgentSession(): Promise<{ owner_id: string; username: string; backend: string }> {
-  const { data } = await requestJson<{ owner_id: string; username: string; backend: string }>(
+export interface AgentTaskItem {
+  id: number
+  title: string
+  status: 'open' | 'completed'
+  version: number
+  created_at: number
+}
+
+export interface AgentSessionInfo {
+  owner_id: string
+  username: string
+  backend: string
+}
+
+export async function checkAgentSession(): Promise<AgentSessionInfo | null> {
+  try {
+    const { data } = await requestJson<AgentSessionInfo>('/api/agent/session')
+    return data
+  } catch (err) {
+    if (err instanceof WorkspaceApiError && err.info.status === 401) {
+      return null
+    }
+    throw err
+  }
+}
+
+export async function ensureAgentSession(bearerToken?: string): Promise<AgentSessionInfo> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (bearerToken && bearerToken.trim()) {
+    headers.Authorization = `Bearer ${bearerToken.trim()}`
+  }
+  const { data } = await requestJson<AgentSessionInfo>(
     '/api/agent/session',
+    { method: 'POST', headers, body: '{}' },
+  )
+  return data
+}
+
+export async function logoutAgentSession(): Promise<{ logged_out: boolean; revoked: boolean }> {
+  const { data } = await requestJson<{ logged_out: boolean; revoked: boolean }>(
+    '/api/agent/logout',
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
   )
+  return data
+}
+
+export async function fetchAgentTasks(): Promise<{ tasks: AgentTaskItem[] }> {
+  const { data } = await requestJson<{ tasks: AgentTaskItem[] }>('/api/agent/tasks')
+  return data
+}
+
+export async function createAgentTask(title: string): Promise<{ task: AgentTaskItem }> {
+  const { data } = await requestJson<{ task: AgentTaskItem }>('/api/agent/tasks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }),
+  })
+  return data
+}
+
+export async function fetchPendingAgentApprovals(): Promise<{ approvals: Record<string, unknown>[] }> {
+  const { data } = await requestJson<{ approvals: Record<string, unknown>[] }>('/api/agent/approvals/pending')
   return data
 }
 

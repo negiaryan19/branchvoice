@@ -349,12 +349,29 @@ class AgentStore:
             return None
         return {"owner_id": row["owner_id"], "username": row["username"], "session_id": session_id}
 
-    def revoke_session(self, raw_token: str | None) -> None:
+    def revoke_session(self, raw_token: str | None) -> bool:
         if not raw_token or "." not in raw_token:
-            return
+            return False
         session_id = raw_token.split(".", 1)[0]
         with self.tx() as db:
+            row = db.execute(
+                "SELECT token_hash, token_salt, revoked FROM owner_sessions WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            if not row or not verify_secret(raw_token, row["token_hash"], row["token_salt"]):
+                return False
+            if row["revoked"]:
+                return False
             db.execute("UPDATE owner_sessions SET revoked=1 WHERE session_id=?", (session_id,))
+            return True
+
+    def get_run_status(self, owner_id: str, run_id: str) -> str | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT status FROM agent_runs WHERE owner_id=? AND id=?",
+                (owner_id, run_id),
+            ).fetchone()
+        return str(row["status"]) if row else None
 
     # ---------- Restart / Crash Recovery ----------
     def mark_restarted(self) -> dict[str, int]:
