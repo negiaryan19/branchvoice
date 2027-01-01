@@ -24,7 +24,8 @@ class FakeCeleryApp:
     def __init__(self):
         self.tasks = {}
 
-    def task(self, *, name, autoretry_for=(), retry_backoff=False, max_retries=0):
+    def task(self, *, name, autoretry_for=(), retry_backoff=False, max_retries=0, serializer="json"):
+        assert serializer == "json"
         def decorator(fn):
             self.tasks[name] = fn
             return fn
@@ -201,9 +202,9 @@ class Phase41HardeningTests(unittest.TestCase):
                 with self.assertRaises(agent_tasks.CloudAgentBackendUnavailableError):
                     agent_tasks.execute_agent_run_impl("run-1", "owner-1")
 
-        # Even with PostgreSQL DATABASE_URL, fails closed with typed CloudAgentBackendUnavailableError (NOT NotImplementedError).
+        # Phase 4.2B: PostgreSQL DATABASE_URL enters the real execution path and rejects malformed UUIDs.
         with patch.dict(os.environ, {"DATABASE_URL": "postgresql+psycopg://u:p@db/bv"}):
-            with self.assertRaises(agent_tasks.CloudAgentBackendUnavailableError):
+            with self.assertRaises(ValueError):
                 agent_tasks.execute_agent_run_impl("run-1", "owner-1")
 
         # Empty DATABASE_URL preserves False (local-outbox fallback) even when _CELERY_TASK is registered.

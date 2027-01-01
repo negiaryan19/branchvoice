@@ -46,6 +46,7 @@ def _reset_tables(store: PostgresAgentStore) -> None:
         conn.execute(text("DROP FUNCTION IF EXISTS pg_corrupt_task()"))
         conn.execute(text("""
             TRUNCATE TABLE
+                worker_heartbeats,
                 agent_audit_events,
                 agent_error_records,
                 agent_checkpoints,
@@ -708,6 +709,12 @@ class PostgresAgentStoreIntegrationTests(unittest.TestCase):
             }],
             lease_token=claim["lease_token"],
         )
+        # Release the worker lease (idle run) before owner cancel -> immediate CANCELLED.
+        with self.store.engine.begin() as conn:
+            conn.execute(
+                text("UPDATE agent_runs SET lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL WHERE id = :r"),
+                {"r": cancelled_run["id"]},
+            )
         self.store.cancel_run_tx(self.alice["owner_id"], cancelled_run["id"])
         ok = self.store.open_approval_tx(
             self.alice["owner_id"], cancelled_run["id"],
