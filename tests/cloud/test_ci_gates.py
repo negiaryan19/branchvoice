@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import copy
+import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import patch
+
+import pytest
 
 from scripts import ci_safety, eval_gate, hygiene_check, verify_runtime_imports
 
@@ -100,6 +104,202 @@ def test_ci_safety_blocks_dev_and_remote_targets() -> None:
         test_redis_url="redis://127.0.0.1:6379/0",
         allow_flag="1",
     )
+    # PostgreSQL-only validation succeeds without Redis even if a developer Redis env var exists
+    assert (
+        ci_safety.validate_destructive_cloud_env(
+            database_url="postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/bv_ci_disposable",
+            redis_url="",
+            allow_flag="1",
+            require_redis=False,
+        )
+        == []
+    )
+    assert (
+        ci_safety.validate_destructive_cloud_env(
+            database_url="postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/bv_ci_disposable",
+            redis_url="redis://127.0.0.1:6379/0",
+            allow_flag="1",
+            require_redis=False,
+        )
+        == []
+    )
+    # TEST_* overrides alone are accepted when valid and rejected when unsafe
+    assert (
+        ci_safety.validate_destructive_cloud_env(
+            database_url="",
+            redis_url="",
+            test_postgres_url="postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/bv_ci_disposable",
+            test_redis_url="redis://127.0.0.1:56381/0",
+            allow_flag="1",
+        )
+        == []
+    )
+    assert ci_safety.validate_destructive_cloud_env(
+        database_url="",
+        redis_url="redis://127.0.0.1:56381/0",
+        allow_flag="1",
+    )
+    assert ci_safety.validate_destructive_cloud_env(
+        database_url="postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/bv_ci_disposable",
+        redis_url="",
+        allow_flag="1",
+        require_redis=True,
+    )
+
+
+def _clean_cloud_env(**overrides: str) -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "DATABASE_URL",
+            "TEST_POSTGRES_URL",
+            "REDIS_URL",
+            "TEST_REDIS_URL",
+            "BRANCHVOICE_ALLOW_DESTRUCTIVE_TESTS",
+            "BRANCHVOICE_ALLOW_PROTECTED_PG_PORT",
+            "BRANCHVOICE_ALLOW_PROTECTED_REDIS_PORT",
+            "BRANCHVOICE_CI_ISOLATED_SERVICES",
+        }
+    }
+    env.update(overrides)
+    return env
+
+
+@pytest.mark.parametrize("runner", ["pytest", "unittest"])
+@pytest.mark.parametrize(
+    ("target", "extra_env"),
+    [
+        (
+            "tests/cloud/test_postgres_agent_store.py",
+            {
+                "DATABASE_URL": "postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/bv_ci_disposable",
+            },
+        ),
+        (
+            "tests/cloud/test_postgres_agent_store.py",
+            {
+                "DATABASE_URL": "postgresql+psycopg://bv_ci:pass@127.0.0.1:55432/bv_ci_disposable",
+                "BRANCHVOICE_ALLOW_DESTRUCTIVE_TESTS": "1",
+            },
+        ),
+        (
+            "tests/cloud/test_postgres_agent_store.py",
+            {
+                "DATABASE_URL": "postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/branchvoice",
+                "BRANCHVOICE_ALLOW_DESTRUCTIVE_TESTS": "1",
+            },
+        ),
+        (
+            "tests/cloud/test_postgres_agent_store.py",
+            {
+                "DATABASE_URL": "postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/bv_ci_disposable",
+                "TEST_POSTGRES_URL": "postgresql+psycopg://bv_ci:pass@127.0.0.1:55432/branchvoice",
+                "BRANCHVOICE_ALLOW_DESTRUCTIVE_TESTS": "1",
+            },
+        ),
+        (
+            "tests/cloud/test_durable_celery_e2e.py",
+            {
+                "DATABASE_URL": "postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/bv_ci_disposable",
+                "REDIS_URL": "redis://127.0.0.1:56381/0",
+            },
+        ),
+        (
+            "tests/cloud/test_durable_celery_e2e.py",
+            {
+                "DATABASE_URL": "postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/bv_ci_disposable",
+                "REDIS_URL": "redis://127.0.0.1:6379/0",
+                "BRANCHVOICE_ALLOW_DESTRUCTIVE_TESTS": "1",
+            },
+        ),
+        (
+            "tests/cloud/test_durable_celery_e2e.py",
+            {
+                "DATABASE_URL": "postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/bv_ci_disposable",
+                "TEST_POSTGRES_URL": "postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/branchvoice",
+                "REDIS_URL": "redis://127.0.0.1:56381/0",
+                "BRANCHVOICE_ALLOW_DESTRUCTIVE_TESTS": "1",
+            },
+        ),
+        (
+            "tests/cloud/test_durable_celery_e2e.py",
+            {
+                "DATABASE_URL": "postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/bv_ci_disposable",
+                "REDIS_URL": "redis://127.0.0.1:56381/0",
+                "TEST_REDIS_URL": "redis://127.0.0.1:6379/0",
+                "BRANCHVOICE_ALLOW_DESTRUCTIVE_TESTS": "1",
+            },
+        ),
+    ],
+)
+def test_direct_pytest_and_unittest_block_unsafe_cloud_targets(
+    runner: str, target: str, extra_env: dict[str, str]
+) -> None:
+    cmd = (
+        [sys.executable, "-m", "pytest", "-q", target]
+        if runner == "pytest"
+        else [sys.executable, "-m", "unittest", target]
+    )
+    proc = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        env=_clean_cloud_env(**extra_env),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode != 0, f"{runner} {target} unexpectedly passed for {extra_env}"
+    combined = proc.stdout + "\n" + proc.stderr
+    assert "SAFETY BLOCK:" in combined, f"Expected SAFETY BLOCK in output, got:\n{combined}"
+
+
+def test_setupclass_blocks_before_migrations_connections_or_env_mutation(monkeypatch) -> None:
+    safe_pg = "postgresql+psycopg://bv_ci:pass@127.0.0.1:55441/bv_ci_disposable"
+    safe_redis = "redis://127.0.0.1:56381/0"
+    monkeypatch.setenv("DATABASE_URL", safe_pg)
+    monkeypatch.setenv("REDIS_URL", safe_redis)
+    monkeypatch.delenv("TEST_POSTGRES_URL", raising=False)
+    monkeypatch.delenv("TEST_REDIS_URL", raising=False)
+    monkeypatch.delenv("BRANCHVOICE_ALLOW_DESTRUCTIVE_TESTS", raising=False)
+    monkeypatch.delenv("BRANCHVOICE_ALLOW_PROTECTED_PG_PORT", raising=False)
+    monkeypatch.delenv("BRANCHVOICE_ALLOW_PROTECTED_REDIS_PORT", raising=False)
+    monkeypatch.delenv("BRANCHVOICE_CI_ISOLATED_SERVICES", raising=False)
+
+    import tests.cloud.test_durable_celery_e2e as celery_mod
+    import tests.cloud.test_postgres_agent_store as pg_mod
+
+    monkeypatch.setattr(pg_mod, "DATABASE_URL", safe_pg)
+    monkeypatch.setattr(celery_mod, "DATABASE_URL", safe_pg)
+    monkeypatch.setattr(celery_mod, "REDIS_URL", safe_redis)
+
+    with (
+        patch.object(pg_mod, "_run_alembic") as pg_mig,
+        patch.object(pg_mod, "PostgresAgentStore", create=True) as pg_store,
+    ):
+        with pytest.raises(RuntimeError, match="SAFETY BLOCK:"):
+            pg_mod.PostgresAgentStoreIntegrationTests.setUpClass()
+        pg_mig.assert_not_called()
+        pg_store.assert_not_called()
+
+    monkeypatch.setenv("BRANCHVOICE_ALLOW_DESTRUCTIVE_TESTS", "1")
+    monkeypatch.setenv("TEST_REDIS_URL", "redis://127.0.0.1:6379/0")
+    monkeypatch.setenv("BRANCHVOICE_AGENT_EXECUTION_MODE", "rules")
+    with (
+        patch.object(celery_mod, "_run_alembic") as cel_mig,
+        patch.object(celery_mod, "PostgresAgentStore") as cel_store,
+    ):
+        with pytest.raises(RuntimeError, match="SAFETY BLOCK:"):
+            celery_mod.DurableCeleryE2ETests.setUpClass()
+        cel_mig.assert_not_called()
+        cel_store.assert_not_called()
+    assert os.environ["BRANCHVOICE_AGENT_EXECUTION_MODE"] == "rules"
+
+    # Also prove PG-only _guard_postgres_target passes without Redis when opted in.
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("TEST_REDIS_URL", raising=False)
+    pg_mod._guard_postgres_target()
 
 
 def test_hygiene_env_example_and_subdir_action_detection(tmp_path: Path, monkeypatch) -> None:

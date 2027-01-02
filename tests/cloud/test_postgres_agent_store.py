@@ -18,6 +18,12 @@ from unittest.mock import patch
 from urllib.parse import urlsplit, urlunsplit
 import uuid
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.ci_safety import assert_safe_destructive_cloud_env  # noqa: E402
+
 RAW_DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 IS_POSTGRES = RAW_DATABASE_URL.casefold().startswith(("postgresql://", "postgresql+psycopg://"))
 DATABASE_URL = (
@@ -40,7 +46,15 @@ if IS_POSTGRES:
     from backend.main import app
 
 
+def _guard_postgres_target() -> None:
+    assert_safe_destructive_cloud_env(
+        require_redis=False,
+        extra_postgres_urls=(("DATABASE_URL(imported)", DATABASE_URL),),
+    )
+
+
 def _reset_tables(store: PostgresAgentStore) -> None:
+    _guard_postgres_target()
     with store.engine.begin() as conn:
         conn.execute(text("DROP TRIGGER IF EXISTS trg_pg_corrupt_task ON agent_tasks"))
         conn.execute(text("DROP FUNCTION IF EXISTS pg_corrupt_task()"))
@@ -90,6 +104,7 @@ def _swap_dbname(db_url: str, dbname: str) -> str:
 class PostgresAgentStoreIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        _guard_postgres_target()
         _run_alembic(DATABASE_URL, "upgrade", "head")
         cls.store = PostgresAgentStore(DATABASE_URL)
 
