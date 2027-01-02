@@ -13,7 +13,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 import uuid
@@ -31,6 +30,12 @@ from backend.cloud import agent_app, agent_tasks, dispatch, health, supervisor
 from backend.cloud.agent_engine import AgentEngine
 from backend.cloud.agent_store import AgentStoreError
 from backend.cloud.postgres_agent_store import PostgresAgentStore, normalize_postgres_url
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.ci_safety import assert_safe_destructive_cloud_env  # noqa: E402
 
 RAW_DB_URL = os.getenv("TEST_POSTGRES_URL") or os.getenv("DATABASE_URL", "")
 REDIS_URL = os.getenv("TEST_REDIS_URL") or os.getenv("REDIS_URL", "")
@@ -60,7 +65,16 @@ def _run_alembic(db_url: str, *args: str, check: bool = True) -> subprocess.Comp
     return res
 
 
+def _guard_cloud_targets() -> None:
+    assert_safe_destructive_cloud_env(
+        require_redis=True,
+        extra_postgres_urls=(("DATABASE_URL(imported)", DATABASE_URL),),
+        extra_redis_urls=(("REDIS_URL(imported)", REDIS_URL),),
+    )
+
+
 def _reset_cloud(store: PostgresAgentStore) -> None:
+    _guard_cloud_targets()
     with store.engine.begin() as conn:
         conn.execute(text("""
             TRUNCATE TABLE
@@ -126,6 +140,7 @@ class _MockExternalLedger:
 class DurableCeleryE2ETests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        _guard_cloud_targets()
         cls._saved_env = {
             k: os.environ.get(k)
             for k in (
@@ -509,6 +524,7 @@ class DurableCeleryE2ETests(unittest.TestCase):
         c = self.store.claim_run_lease(self.alice["owner_id"], r_retry["id"], "w-r", lease_seconds=30)
         st = self.store.schedule_retry_tx(self.alice["owner_id"], r_retry["id"], "rate limited", lease_token=c["lease_token"], delay_seconds=0)
         self.assertEqual(st, "RETRY_SCHEDULED")
+        _guard_cloud_targets()
         with Redis.from_url(REDIS_URL) as r:
             r.flushdb()
         sweep_r = self.store.run_recovery_sweep(now=int(time.time()) + 5)

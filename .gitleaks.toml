@@ -1,0 +1,25 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic fake Anthropic token used exclusively inside test_redacted_structured_logging."
+condition = "AND"
+paths = ['''^tests/test_phase4_agent\.py$''']
+regexTarget = "secret"
+regexes = ['''^sk[-]ant[-]api03[-]1234567890abcdef$''']
+
+[[allowlists]]
+description = "Synthetic fake test tokens present only in historical Phase 4.3A commit c57e1aa."
+condition = "AND"
+commits = ["c57e1aaf710dc6d7a4745a80742dd9771e635112"]
+paths = ['''^(?:scripts/hygiene_check|tests/cloud/test_ci_gates)\.py$''']
+regexTarget = "secret"
+regexes = ['''^(?:sk[-]ant[-]api03[-]secretvalue1234567890|sk[-]ant[-]api03[-]1234567890abcdef|eyJhbGciOiJIUzI1NiJ9)$''']
+
+[[allowlists]]
+description = "Synthetic idempotency_key fixture 'legacy-idem-01' in historical commit 11a2d78."
+condition = "AND"
+commits = ["11a2d78e8636fa7d876d8b0743a431b28f15f986"]
+paths = ['''^tests/cloud/test_postgres_agent_store\.py$''']
+regexTarget = "secret"
+regexes = ['''^legacy[-]idem[-]01$''']

@@ -1,0 +1,31 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = [".venv", ".venv-*", "frontend/node_modules", "frontend/dist", "frontend/dist-cloud"]
+
+[tool.ruff.lint]
+select = ["E", "F"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+follow_imports = "silent"
+warn_unused_ignores = true
+check_untyped_defs = false
+files = [
+  "backend/cloud/migrations_meta.py",
+  "backend/cloud/agent_states.py",
+  "backend/cloud/pricing.py",
+  "backend/cloud/logging_utils.py",
+  "backend/cloud/policy.py",
+  "backend/cloud/owner_cli.py",
+  "scripts/ci_safety.py",
+  "scripts/eval_gate.py",
+  "scripts/hygiene_check.py",
+  "scripts/verify_runtime_imports.py",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

@@ -3,6 +3,7 @@
 Keeps anonymous HTTP owner registration disabled by default while giving operators a
 supported way to issue or revoke sessions without embedding secrets in URLs or logs.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -35,11 +36,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "issue-session":
             owner_id, session_token = store.ensure_owner(args.username)
-            print(json.dumps({
-                "owner_id": owner_id,
-                "username": args.username.strip(),
-                "session_token": session_token,
-            }))
+            print(
+                json.dumps(
+                    {
+                        "owner_id": owner_id,
+                        "username": args.username.strip(),
+                        "session_token": session_token,
+                    }
+                )
+            )
             return 0
         token = sys.stdin.read().strip()
         if not token:

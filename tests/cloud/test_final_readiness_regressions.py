@@ -1,4 +1,5 @@
 """Regression tests for Phase 4.2B final production readiness fixes."""
+
 from __future__ import annotations
 
 import ast
@@ -34,11 +35,7 @@ def test_expected_migration_head_matches_alembic_scripts() -> None:
 
 def test_is_expected_migration_fails_closed() -> None:
     def _fake_conn(rows: list[str]):
-        return SimpleNamespace(
-            execute=lambda _stmt: SimpleNamespace(
-                scalars=lambda: SimpleNamespace(all=lambda: rows)
-            )
-        )
+        return SimpleNamespace(execute=lambda _stmt: SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: rows)))
 
     assert migrations_meta.is_expected_migration(_fake_conn(["0008"])) == (True, "0008")
     assert migrations_meta.is_expected_migration(_fake_conn(["0004"])) == (False, "0004")
@@ -179,10 +176,7 @@ def test_dispatcher_configures_info_logging_and_redacts_secrets(caplog: pytest.L
     src = (REPO_ROOT / "backend" / "cloud" / "dispatch.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     assert "logging.basicConfig" in src
-    assert any(
-        isinstance(node, ast.If) and "__main__" in ast.unparse(node.test)
-        for node in tree.body
-    )
+    assert any(isinstance(node, ast.If) and "__main__" in ast.unparse(node.test) for node in tree.body)
 
     fake_intent = {
         "id": 7,
@@ -202,9 +196,7 @@ def test_dispatcher_configures_info_logging_and_redacts_secrets(caplog: pytest.L
     with patch.dict(
         os.environ,
         {
-            "DATABASE_URL": os.environ.get(
-                "DATABASE_URL", "postgresql+psycopg://unused:unused@127.0.0.1:1/unused"
-            ),
+            "DATABASE_URL": os.environ.get("DATABASE_URL", "postgresql+psycopg://unused:unused@127.0.0.1:1/unused"),
             "REDIS_URL": os.environ.get("REDIS_URL", "redis://127.0.0.1:1/0"),
         },
         clear=False,
@@ -212,9 +204,7 @@ def test_dispatcher_configures_info_logging_and_redacts_secrets(caplog: pytest.L
         from backend.cloud import dispatch
 
         with caplog.at_level(logging.INFO, logger="branchvoice.cloud.dispatcher"):
-            handled = dispatch.dispatch_one_agent_outbox(
-                worker_id="disp-test", store=fake_store, publisher=_boom
-            )
+            handled = dispatch.dispatch_one_agent_outbox(worker_id="disp-test", store=fake_store, publisher=_boom)
     assert handled is True
     combined = "\n".join(r.getMessage() for r in caplog.records)
     assert "outbox_dispatch_failed" in combined

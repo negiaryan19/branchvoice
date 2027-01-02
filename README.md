@@ -271,7 +271,11 @@ Shut down gracefully with `docker compose down` (volumes `pgdata` and `redisdata
 To run the real PG + Redis + Celery E2E test suite against disposable Docker containers:
 
 ```bash
-DATABASE_URL=postgresql+psycopg://bvtest:bvtest@127.0.0.1:55441/bvtest \
-REDIS_URL=redis://127.0.0.1:56381/0 \
-python -m pytest -v tests/cloud/test_postgres_agent_store.py tests/cloud/test_durable_celery_e2e.py
+make test-cloud
 ```
+
+## Automated CI & Local Developer Commands (Phase 4.3A)
+
+GitHub Actions (`.github/workflows/ci.yml`) runs 6 parallel zero-paid-API jobs on every PR targeting `main`: backend quality/lint/types, frozen 100-prompt deterministic eval gate, isolated PostgreSQL 16 + Redis 7 + Celery integration, full 9-service Docker Compose + Playwright E2E, frontend build/audit + 4 local browser suites, and security/secret/workflow hygiene (`gitleaks`, `actionlint`, `pip-audit`).
+
+See [`docs/CI.md`](docs/CI.md) and [`docs/TESTING.md`](docs/TESTING.md) for full details and `Makefile` commands (`make lint`, `make hygiene`, `make test`, `make test-eval`, `make test-ui`, `make test-e2e`, `make test-cloud`, `make ci`).

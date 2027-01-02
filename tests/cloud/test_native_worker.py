@@ -1,5 +1,4 @@
 """Unit tests for the trusted host worker loop."""
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
